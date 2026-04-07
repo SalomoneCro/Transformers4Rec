@@ -54,6 +54,7 @@ def temporal_split_indices(
     train_ratio: float = 0.7,
     val_ratio: float = 0.15,
 ) -> SplitIndices:
+    # Split temporal por último timestamp para evitar fuga de información al futuro.
     df = pd.read_csv(trajectory_path)
     df["_row_id"] = np.arange(len(df))
     df["_last_ts"] = df["timestamps"].apply(_parse_last_timestamp)
@@ -102,8 +103,10 @@ def save_split_artifacts(
     actions = tensor_data["actions"].long()
     masks = tensor_data["attention_mask"].float()
     rtgs = tensor_data["rtgs"].float() if "rtgs" in tensor_data else None
+    timesteps = tensor_data["timesteps"].long() if "timesteps" in tensor_data else None
     state_dim = int(tensor_data["state_dim"])
     act_dim = int(tensor_data["act_dim"])
+    max_timestep = int(tensor_data["max_timestep"]) if "max_timestep" in tensor_data else int(states.shape[1] - 1)
 
     split_to_idx = {
         "train": torch.tensor(split.train, dtype=torch.long),
@@ -112,15 +115,19 @@ def save_split_artifacts(
     }
 
     for split_name, idx in split_to_idx.items():
+        # Cada split preserva las mismas modalidades ya tensorizadas.
         payload = {
             "states": states[idx],
             "actions": actions[idx],
             "attention_mask": masks[idx],
             "state_dim": state_dim,
             "act_dim": act_dim,
+            "max_timestep": max_timestep,
         }
         if rtgs is not None:
             payload["rtgs"] = rtgs[idx]
+        if timesteps is not None:
+            payload["timesteps"] = timesteps[idx]
         out_path = os.path.join(processed_dir, f"tensor_dataset_{split_name}.pt")
         torch.save(payload, out_path)
 

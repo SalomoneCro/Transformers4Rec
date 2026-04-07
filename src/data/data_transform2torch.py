@@ -9,6 +9,7 @@ class RLSequenceDataset(Dataset):
     def __init__(self, dataframe, context_length=20):
         self.data = dataframe.reset_index(drop=True)
         self.context_length = context_length
+        self.max_timestep = int(max(len(seq) for seq in self.data["observations"]) - 1)
         
         # Detectar la dimensión del vector de estado automáticamente
         self.state_dim = len(self.data.iloc[0]['observations'][0])
@@ -40,6 +41,7 @@ class RLSequenceDataset(Dataset):
         s_tensor = torch.zeros((self.context_length, self.state_dim), dtype=torch.float32)
         a_tensor = torch.zeros((self.context_length, 1), dtype=torch.long)
         rtg_tensor = torch.zeros((self.context_length, 1), dtype=torch.float32)
+        timestep_tensor = torch.zeros((self.context_length,), dtype=torch.long)
         mask_tensor = torch.zeros((self.context_length, 1), dtype=torch.float32)
         
         # 3. Truncar si es muy largo
@@ -47,11 +49,13 @@ class RLSequenceDataset(Dataset):
             s_real = states[-self.context_length:]
             a_real = actions[-self.context_length:]
             rtg_real = rtg[-self.context_length:]
+            timestep_real = list(range(seq_len - self.context_length, seq_len))
             real_len = self.context_length
         else:
             s_real = states
             a_real = actions
             rtg_real = rtg
+            timestep_real = list(range(seq_len))
             real_len = seq_len
             
         # 4. Insertar los datos reales al INICIO del tensor (Padding Derecho)
@@ -59,12 +63,14 @@ class RLSequenceDataset(Dataset):
         s_tensor[:real_len] = torch.tensor(s_real, dtype=torch.float32)
         a_tensor[:real_len] = torch.tensor(a_real, dtype=torch.long).unsqueeze(1)
         rtg_tensor[:real_len] = torch.tensor(rtg_real, dtype=torch.float32).unsqueeze(1)
+        timestep_tensor[:real_len] = torch.tensor(timestep_real, dtype=torch.long)
         mask_tensor[:real_len] = 1.0  # 1 indica "dato real", 0 indica "padding"
         
         return {
             'states': s_tensor,
             'actions': a_tensor,
             'rtgs': rtg_tensor,
+            'timesteps': timestep_tensor,
             'attention_mask': mask_tensor
         }
 
@@ -123,6 +129,7 @@ print("\n📦 Empaquetando todos los tensores para guardarlos...")
 all_states = torch.stack([dataset[i]['states'] for i in range(len(dataset))])
 all_actions = torch.stack([dataset[i]['actions'] for i in range(len(dataset))])
 all_rtgs = torch.stack([dataset[i]['rtgs'] for i in range(len(dataset))])
+all_timesteps = torch.stack([dataset[i]['timesteps'] for i in range(len(dataset))])
 all_masks = torch.stack([dataset[i]['attention_mask'] for i in range(len(dataset))])
 
 # Creamos un diccionario con los tensores y las dimensiones clave
@@ -130,9 +137,11 @@ tensor_data = {
     'states': all_states,
     'actions': all_actions,
     'rtgs': all_rtgs,
+    'timesteps': all_timesteps,
     'attention_mask': all_masks,
     'state_dim': dataset.state_dim,
-    'act_dim': dataset.act_dim
+    'act_dim': dataset.act_dim,
+    'max_timestep': dataset.max_timestep,
 }
 
 save_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'data', 'processed', 'tensor_dataset.pt')
