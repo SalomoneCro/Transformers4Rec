@@ -52,7 +52,12 @@ pip install -r requirements.txt
 python src/data/data_transform2torch.py
 ```
 
-Genera `data/processed/tensor_dataset.pt`.
+Genera `data/processed/tensor_dataset.pt` con:
+- `states`
+- `actions`
+- `rtgs`
+- `timesteps`
+- `attention_mask`
 
 ### 2) Generar artefactos de preprocesamiento
 
@@ -106,10 +111,14 @@ python src/models/trajectory_transformer_train.py
 python src/models/decision_transformer_train.py
 ```
 
-- Usa los mismos splits persistidos y `rtgs`
+- Usa los mismos splits persistidos, `rtgs` y `timesteps`
+- Implementa la secuencia paper-style `(R_t, s_t, a_t)` con embeddings de timestep
 - Incluye early stopping configurable en panel `CONFIG`
 - Guarda `models/modelo_decision_transformer.pth`
-- Reporta métricas test para DT y Popularity
+- Puede testear en modo `teacher_forced`, `manual_target_return` o ambos desde `CONFIG["test_eval_mode"]`
+- En `manual_target_return`, el valor inicial se fija con `CONFIG["manual_test_target_return"]`
+- En modo `both`, el bloque `teacher_forced` imprime un resumen del `rtg` real observado en test para contextualizar la comparación
+- Expone inferencia paper-style mediante `DecisionTransformer.get_action(...)`, donde el `target return` debe fijarse manualmente
 
 ## Grid Search TT/DT
 
@@ -137,6 +146,12 @@ Todas las evaluaciones usan:
 - `MRR`
 
 Con el mismo esquema de datos y split para asegurar comparabilidad entre BC, TT y DT.
+
+Nota para `Decision Transformer`:
+- Las métricas del script siguen siendo offline y teacher-forced con el `rtg` observado del dataset.
+- La inferencia paper-style no usa el `rtg` futuro real: requiere fijar un `target return` inicial y actualizarlo online con la recompensa observada.
+- El modo `manual_target_return` sigue evaluando sobre trayectorias logueadas: cambia la condición de retorno, pero no hace rollout cerrado de política.
+- Si `CONFIG["manual_test_target_return"] = None`, el script usa como valor inicial una sugerencia basada en el cuantil `CONFIG["target_return_hint_quantile"]` calculado sobre train.
 
 ## Configuración
 

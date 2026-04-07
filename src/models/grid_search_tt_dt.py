@@ -13,6 +13,9 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
 
+# Reutilizamos la implementación principal de DT para no desalinear arquitectura y resultados.
+from decision_transformer_train import DecisionTransformer
+
 # =========================
 # PANEL DE CONTROL
 # =========================
@@ -87,10 +90,11 @@ def _build_loader(
     actions = split_data["actions"].long()
     masks = split_data["attention_mask"].float()
     if use_rtg:
-        if "rtgs" not in split_data:
-            raise KeyError("El split no tiene 'rtgs', requerido para Decision Transformer.")
+        if "rtgs" not in split_data or "timesteps" not in split_data:
+            raise KeyError("El split no tiene 'rtgs' o 'timesteps', requeridos para Decision Transformer.")
         rtgs = split_data["rtgs"].float()
-        dataset = TensorDataset(states, actions, rtgs, masks)
+        timesteps = split_data["timesteps"].long()
+        dataset = TensorDataset(states, actions, rtgs, timesteps, masks)
     else:
         dataset = TensorDataset(states, actions, masks)
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
@@ -155,77 +159,6 @@ class TrajectoryTransformer(nn.Module):
         return self.out(h)
 
 
-class DecisionTransformer(nn.Module):
-    def __init__(
-        self,
-        state_dim: int,
-        act_dim: int,
-        d_model: int,
-        num_layers: int,
-        num_heads: int,
-        dropout: float,
-        max_context_len: int,
-    ) -> None:
-        super().__init__()
-        self.act_dim = act_dim
-        self.start_action_id = act_dim
-        self.state_proj = nn.Linear(state_dim, d_model)
-        self.action_embed = nn.Embedding(act_dim + 1, d_model)
-        self.rtg_proj = nn.Linear(1, d_model)
-        self.pos_embed = nn.Embedding(max_context_len, d_model)
-        self.input_ln = nn.LayerNorm(d_model)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=num_heads,
-            dim_feedforward=4 * d_model,
-            dropout=dropout,
-            batch_first=True,
-            activation="gelu",
-        )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.out = nn.Linear(d_model, act_dim)
-
-    def _causal_mask(self, seq_len: int, device: torch.device) -> torch.Tensor:
-        return torch.triu(
-            torch.ones((seq_len, seq_len), dtype=torch.bool, device=device),
-            diagonal=1,
-        )
-
-    def forward(
-        self,
-        states: torch.Tensor,
-        actions: torch.Tensor,
-        rtgs: torch.Tensor,
-        padding_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        batch_size, seq_len, _ = states.shape
-        device = states.device
-        valid_mask = padding_mask
-        key_padding_mask = ~valid_mask.squeeze(-1).bool()
-        prev_actions = torch.full(
-            (batch_size, seq_len), fill_value=self.start_action_id, dtype=torch.long, device=device
-        )
-        prev_actions[:, 1:] = actions[:, :-1]
-        pos_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, seq_len)
-        x = (
-            self.state_proj(states)
-            + self.action_embed(prev_actions)
-            + self.rtg_proj(rtgs)
-            + self.pos_embed(pos_ids)
-        )
-        x = self.input_ln(x)
-        x = x * valid_mask
-        # Con padding a la derecha, las posiciones padded quedan fuera del tramo visible
-        # para los tokens reales cuando se combina la causal mask con la key padding mask.
-        h = self.encoder(
-            x,
-            mask=self._causal_mask(seq_len, device),
-            src_key_padding_mask=key_padding_mask,
-        )
-        h = h * valid_mask
-        return self.out(h)
-
-
 def _flatten_valid_positions(
     logits: torch.Tensor, actions: torch.Tensor, masks: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -252,13 +185,16 @@ def train_one_epoch(
     for batch in loader:
         optimizer.zero_grad()
         if model_name == "dt":
-            states, actions, rtgs, masks = batch
+            # DT usa la secuencia completa (estado, accion, rtg, timestep, mask).
+            states, actions, rtgs, timesteps, masks = batch
             states = torch.nan_to_num(states.to(device), nan=0.0, posinf=0.0, neginf=0.0)
             actions = actions.squeeze(-1).to(device)
             rtgs = torch.nan_to_num(rtgs.to(device), nan=0.0, posinf=0.0, neginf=0.0)
+            timesteps = timesteps.to(device)
             masks = masks.to(device)
-            logits = model(states, actions, rtgs, masks)
+            logits = model(states, actions, rtgs, timesteps, masks)
         else:
+            # TT mantiene el formato más simple del repo actual.
             states, actions, masks = batch
             states = torch.nan_to_num(states.to(device), nan=0.0, posinf=0.0, neginf=0.0)
             actions = actions.squeeze(-1).to(device)
@@ -296,12 +232,13 @@ def collect_eval_logits(
 
     for batch in loader:
         if model_name == "dt":
-            states, actions, rtgs, masks = batch
+            states, actions, rtgs, timesteps, masks = batch
             states = torch.nan_to_num(states.to(device), nan=0.0, posinf=0.0, neginf=0.0)
             actions = actions.squeeze(-1).to(device)
             rtgs = torch.nan_to_num(rtgs.to(device), nan=0.0, posinf=0.0, neginf=0.0)
+            timesteps = timesteps.to(device)
             masks = masks.to(device)
-            logits = model(states, actions, rtgs, masks)
+            logits = model(states, actions, rtgs, timesteps, masks)
         else:
             states, actions, masks = batch
             states = torch.nan_to_num(states.to(device), nan=0.0, posinf=0.0, neginf=0.0)
@@ -400,6 +337,7 @@ def create_model(
     state_dim: int,
     act_dim: int,
     seq_len: int,
+    max_timestep: int,
     hp: Dict,
     device: torch.device,
 ) -> nn.Module:
@@ -415,6 +353,7 @@ def create_model(
             max_context_len=max_context,
         ).to(device)
     if model_name == "dt":
+        # El grid search comparte exactamente la clase DT del script principal.
         return DecisionTransformer(
             state_dim=state_dim,
             act_dim=act_dim,
@@ -423,6 +362,7 @@ def create_model(
             num_heads=int(hp["num_heads"]),
             dropout=float(hp["dropout"]),
             max_context_len=max_context,
+            max_timestep=max_timestep,
         ).to(device)
     raise ValueError(f"Modelo no soportado: {model_name}")
 
@@ -446,7 +386,12 @@ def run_trial(
     state_dim = int(train_data["state_dim"])
     act_dim = int(train_data["act_dim"])
     seq_len = int(train_data["states"].shape[1])
-    model = create_model(model_name, state_dim, act_dim, seq_len, hp, device)
+    max_timestep = max(
+        int(train_data.get("max_timestep", train_data["timesteps"].max().item())),
+        int(val_data.get("max_timestep", val_data["timesteps"].max().item())),
+        int(test_data.get("max_timestep", test_data["timesteps"].max().item())),
+    )
+    model = create_model(model_name, state_dim, act_dim, seq_len, max_timestep, hp, device)
 
     optimizer = optim.AdamW(
         model.parameters(),
