@@ -26,6 +26,10 @@ CONFIG = {
     "grad_clip_norm": 1.0,
     "early_stopping_patience": 5,
     "early_stopping_min_delta": 1e-4,
+    # early stopping se mantiene por val_loss (senal suave)
+    # y el checkpoint final se selecciona por metrica downstream de accion en val.
+    "checkpoint_selection_metric": "val_mrr",  # "val_mrr", "val_ndcg", "val_hr", "val_loss"
+    "checkpoint_selection_k": 10,
     "target_return_hint_quantile": 0.9,
     "test_eval_mode": "both",  # "teacher_forced", "manual_target_return", "both"
     "manual_test_target_return": 3,  # None => usa target_return_hint_quantile sobre train
@@ -502,6 +506,27 @@ def format_metrics(title: str, metrics: Dict[str, float], ks: Iterable[int]) -> 
     return f"{title}: " + " | ".join(ordered)
 
 
+def checkpoint_selection_score(
+    metric_name: str,
+    val_loss: float,
+    val_metrics: Dict[str, float],
+    k: int,
+) -> float:
+    metric = str(metric_name).strip().lower()
+    if metric == "val_loss":
+        return -float(val_loss)  # max score => min loss
+    if metric == "val_mrr":
+        return float(val_metrics["MRR"])
+    if metric == "val_ndcg":
+        return float(val_metrics[f"NDCG@{int(k)}"])
+    if metric == "val_hr":
+        return float(val_metrics[f"HR@{int(k)}"])
+    raise ValueError(
+        f"checkpoint_selection_metric={metric_name} no es valido. "
+        "Usa: val_mrr, val_ndcg, val_hr o val_loss."
+    )
+
+
 def suggest_target_return(split_data: Dict[str, torch.Tensor], quantile: float) -> float:
     # Toma RTG inicial por trayectoria para sugerir una escala razonable de conditioning.
     rtgs = split_data["rtgs"].float().squeeze(-1)
@@ -602,6 +627,9 @@ def main() -> None:
 
     batch_size = int(CONFIG["batch_size"])
     topk = [int(k) for k in CONFIG["topk"]]
+    ckpt_k = int(CONFIG["checkpoint_selection_k"])
+    val_metric_ks = sorted(set(topk + [ckpt_k]))
+    checkpoint_metric_name = str(CONFIG["checkpoint_selection_metric"]).strip().lower()
     train_loader = _build_loader(train_data, batch_size=batch_size, shuffle=True)
     val_loader = _build_loader(val_data, batch_size=batch_size, shuffle=False)
     test_loader = _build_loader(test_data, batch_size=batch_size, shuffle=False)
@@ -614,7 +642,11 @@ def main() -> None:
     criterion = nn.CrossEntropyLoss()
 
     best_val_loss = float("inf")
-    best_state = None
+    best_val_loss_state = None
+    best_checkpoint_state = None
+    best_checkpoint_score = float("-inf")
+    best_checkpoint_epoch = 0
+    best_checkpoint_aux = ""
     epochs_without_improvement = 0
     patience = int(CONFIG["early_stopping_patience"])
     min_delta = float(CONFIG["early_stopping_min_delta"])
@@ -633,21 +665,47 @@ def main() -> None:
         val_logits, val_targets = collect_eval_logits(model, val_loader, device)
         if val_targets.numel() == 0:
             val_loss = float("inf")
+            val_metrics = {f"HR@{k}": 0.0 for k in val_metric_ks}
+            val_metrics.update({f"NDCG@{k}": 0.0 for k in val_metric_ks})
+            val_metrics["MRR"] = 0.0
         elif not torch.isfinite(val_logits).all():
             val_loss = float("inf")
+            val_metrics = {f"HR@{k}": 0.0 for k in val_metric_ks}
+            val_metrics.update({f"NDCG@{k}": 0.0 for k in val_metric_ks})
+            val_metrics["MRR"] = 0.0
         else:
             val_loss = criterion(val_logits, val_targets).item()
+            val_metrics = topk_metrics_from_logits(val_logits, val_targets, val_metric_ks)
+
+        selection_score = checkpoint_selection_score(
+            metric_name=checkpoint_metric_name,
+            val_loss=val_loss,
+            val_metrics=val_metrics,
+            k=ckpt_k,
+        )
+        if selection_score > best_checkpoint_score:
+            best_checkpoint_score = selection_score
+            best_checkpoint_state = {k: v.cpu() for k, v in model.state_dict().items()}
+            best_checkpoint_epoch = epoch + 1
+            best_checkpoint_aux = (
+                f"val_loss={val_loss:.4f} | val_MRR={val_metrics['MRR']:.4f} | "
+                f"val_NDCG@{ckpt_k}={val_metrics[f'NDCG@{ckpt_k}']:.4f} | "
+                f"val_HR@{ckpt_k}={val_metrics[f'HR@{ckpt_k}']:.4f}"
+            )
 
         if val_loss < (best_val_loss - min_delta):
             best_val_loss = val_loss
-            best_state = {k: v.cpu() for k, v in model.state_dict().items()}
+            best_val_loss_state = {k: v.cpu() for k, v in model.state_dict().items()}
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
 
         print(
             f"Epoch {epoch + 1:02d}/{epochs} | "
-            f"train_loss={train_loss:.4f} | train_acc={train_acc:.2f}% | val_loss={val_loss:.4f}"
+            f"train_loss={train_loss:.4f} | train_acc={train_acc:.2f}% | "
+            f"val_loss={val_loss:.4f} | val_MRR={val_metrics['MRR']:.4f} | "
+            f"val_NDCG@{ckpt_k}={val_metrics[f'NDCG@{ckpt_k}']:.4f} | "
+            f"val_HR@{ckpt_k}={val_metrics[f'HR@{ckpt_k}']:.4f}"
         )
         if epochs_without_improvement >= patience:
             print(
@@ -656,8 +714,15 @@ def main() -> None:
             )
             break
 
-    if best_state is not None:
-        model.load_state_dict(best_state)
+    if best_checkpoint_state is not None:
+        model.load_state_dict(best_checkpoint_state)
+        print(
+            "Checkpoint seleccionado por métrica de acción en val -> "
+            f"metric={checkpoint_metric_name}, epoch={best_checkpoint_epoch}, {best_checkpoint_aux}"
+        )
+    elif best_val_loss_state is not None:
+        model.load_state_dict(best_val_loss_state)
+        print("Checkpoint de fallback seleccionado por val_loss.")
 
     torch.save(model.state_dict(), model_path)
     print(f"💾 Modelo guardado en: {model_path}")

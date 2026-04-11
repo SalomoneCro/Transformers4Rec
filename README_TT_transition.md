@@ -157,7 +157,12 @@ Objetivo:
 
 Estado:
 
-- pendiente.
+- en progreso.
+
+Avance implementado:
+
+- `Decision Transformer` y `Trajectory Transformer` ahora mantienen `early stopping` por `val_loss`, pero seleccionan el checkpoint final por metrica de accion en `val` (configurable).
+- esto reduce la inestabilidad del corte (senal suave) sin perder alineacion con el objetivo downstream de recomendacion.
 
 ## Decisiones de diseno ya tomadas
 
@@ -190,12 +195,12 @@ Estado actual:
 - artefactos TT generados y validados;
 - entrenamiento token-level TT implementado;
 - evaluacion `TT-planner` implementada;
-- pendiente bloque final de integracion y criterios de seleccion de checkpoint (Bloque 5).
+- seleccion de checkpoint por metrica downstream en `val` implementada para DT y TT;
+- pendiente actualizar `grid_search_tt_dt.py` y alinear README principal (Bloque 5).
 
 ## Siguiente paso recomendado
 
 Completar integracion final del Bloque 5:
 
-- definir criterio de seleccion de checkpoint orientado a metrica downstream de accion;
 - actualizar `grid_search_tt_dt.py` para el nuevo TT;
 - alinear README principal y flujo de ejecucion final.

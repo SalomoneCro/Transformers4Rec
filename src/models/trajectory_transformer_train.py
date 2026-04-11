@@ -29,6 +29,14 @@ CONFIG = {
     "max_train_windows": None,  # int or None
     "max_val_windows": None,  # int or None
     "max_test_windows": None,  # int or None
+    # early stopping se mantiene por val_loss (senal suave)
+    # y el checkpoint final puede seleccionarse por metrica de accion en val.
+    "checkpoint_selection_metric": "val_planner_mrr",  # "val_planner_mrr", "val_planner_ndcg", "val_planner_hr", "val_action_token_acc", "val_loss"
+    "checkpoint_selection_k": 10,
+    "checkpoint_selection_eval_every_n_epochs": 1,
+    "checkpoint_selection_planner_max_trajectories": 30,
+    "checkpoint_selection_planner_max_steps_per_traj": 5,
+    "checkpoint_selection_planner_action_candidates": 12,
     "planner_eval_enabled": False,
     "planner_horizon_transitions": 3,
     "planner_beam_width": 8,
@@ -649,6 +657,39 @@ def format_metrics(title: str, metrics: Dict[str, float], ks: Iterable[int]) -> 
     return f"{title}: " + " | ".join(ordered)
 
 
+def checkpoint_metric_requires_planner(metric_name: str) -> bool:
+    metric = str(metric_name).strip().lower()
+    return metric.startswith("val_planner_")
+
+
+def checkpoint_selection_score(
+    metric_name: str,
+    val_loss: float,
+    val_action_token_acc: float,
+    planner_metrics: Optional[Dict[str, float]],
+    k: int,
+) -> float:
+    metric = str(metric_name).strip().lower()
+    if metric == "val_loss":
+        return -float(val_loss)  # max score => min loss
+    if metric == "val_action_token_acc":
+        return float(val_action_token_acc)
+    if metric == "val_planner_mrr":
+        return float("-inf") if planner_metrics is None else float(planner_metrics["MRR"])
+    if metric == "val_planner_ndcg":
+        if planner_metrics is None:
+            return float("-inf")
+        return float(planner_metrics[f"NDCG@{int(k)}"])
+    if metric == "val_planner_hr":
+        if planner_metrics is None:
+            return float("-inf")
+        return float(planner_metrics[f"HR@{int(k)}"])
+    raise ValueError(
+        f"checkpoint_selection_metric={metric_name} no es valido. "
+        "Usa: val_planner_mrr, val_planner_ndcg, val_planner_hr, val_action_token_acc o val_loss."
+    )
+
+
 def main() -> None:
     set_seed(int(CONFIG["seed"]))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -688,6 +729,12 @@ def main() -> None:
         f"context_transitions={context_transitions}, block_size_tokens={block_size}, "
         f"stride_tokens={stride_tokens}"
     )
+
+    checkpoint_metric_name = str(CONFIG["checkpoint_selection_metric"]).strip().lower()
+    checkpoint_k = int(CONFIG["checkpoint_selection_k"])
+    checkpoint_eval_every = max(1, int(CONFIG["checkpoint_selection_eval_every_n_epochs"]))
+    planner_metric_ks = sorted(set([int(k) for k in CONFIG["planner_topk"]] + [checkpoint_k]))
+    needs_planner_for_ckpt = checkpoint_metric_requires_planner(checkpoint_metric_name)
 
     train_dataset = TokenWindowDataset(
         split_data=train_data,
@@ -739,10 +786,37 @@ def main() -> None:
     criterion = nn.CrossEntropyLoss(ignore_index=-100)
 
     best_val_loss = float("inf")
-    best_state = None
+    best_val_loss_state = None
+    best_checkpoint_state = None
+    best_checkpoint_score = float("-inf")
+    best_checkpoint_epoch = 0
+    best_checkpoint_aux = ""
     epochs_without_improvement = 0
     patience = int(CONFIG["early_stopping_patience"])
     min_delta = float(CONFIG["early_stopping_min_delta"])
+
+    planner_for_checkpoint = None
+    if needs_planner_for_ckpt:
+        discretizer_data = _load_discretizer(discretizer_path)
+        reward_decoder_ckpt = ScalarBinDecoder(discretizer_data["reward_thresholds"])
+        value_decoder_ckpt = ScalarBinDecoder(discretizer_data["value_thresholds"])
+        planner_for_checkpoint = TrajectoryBeamPlanner(
+            model=model,
+            device=device,
+            num_bins=num_bins,
+            action_dim=action_dim,
+            transition_dim=transition_dim,
+            action_position=action_position,
+            reward_position=reward_position,
+            value_position=value_position,
+            reward_decoder=reward_decoder_ckpt,
+            value_decoder=value_decoder_ckpt,
+            beam_width=int(CONFIG["planner_beam_width"]),
+            expand_candidates_per_beam=int(CONFIG["planner_expand_candidates_per_beam"]),
+            horizon_transitions=int(CONFIG["planner_horizon_transitions"]),
+            value_weight=float(CONFIG["planner_value_weight"]),
+            logprob_weight=float(CONFIG["planner_logprob_weight"]),
+        )
 
     epochs = int(CONFIG["epochs"])
     print(f"Entrenando TT token-level por {epochs} epocas...")
@@ -771,26 +845,88 @@ def main() -> None:
                 action_dim=action_dim,
             )
 
+        planner_val_metrics: Optional[Dict[str, float]] = None
+        should_eval_ckpt_planner = needs_planner_for_ckpt and (
+            ((epoch + 1) % checkpoint_eval_every == 0) or ((epoch + 1) == epochs)
+        )
+        if should_eval_ckpt_planner:
+            val_planner_scores, val_planner_targets = collect_planner_action_scores(
+                planner=planner_for_checkpoint,  # type: ignore[arg-type]
+                split_data=val_data,
+                transition_dim=transition_dim,
+                action_position=action_position,
+                num_bins=num_bins,
+                action_dim=action_dim,
+                max_trajectories=CONFIG["checkpoint_selection_planner_max_trajectories"],
+                max_steps_per_traj=CONFIG["checkpoint_selection_planner_max_steps_per_traj"],
+                max_action_candidates=CONFIG["checkpoint_selection_planner_action_candidates"],
+            )
+            planner_val_metrics = topk_metrics_from_scores(
+                val_planner_scores,
+                val_planner_targets,
+                planner_metric_ks,
+            )
+
+        selection_score = checkpoint_selection_score(
+            metric_name=checkpoint_metric_name,
+            val_loss=val_loss,
+            val_action_token_acc=val_action_token_acc,
+            planner_metrics=planner_val_metrics,
+            k=checkpoint_k,
+        )
+        if selection_score > best_checkpoint_score:
+            best_checkpoint_score = selection_score
+            best_checkpoint_state = {k: v.cpu() for k, v in model.state_dict().items()}
+            best_checkpoint_epoch = epoch + 1
+            if planner_val_metrics is None:
+                best_checkpoint_aux = (
+                    f"val_loss={val_loss:.4f} | val_action_token_acc={val_action_token_acc:.2f}%"
+                )
+            else:
+                best_checkpoint_aux = (
+                    f"val_loss={val_loss:.4f} | val_action_token_acc={val_action_token_acc:.2f}% | "
+                    f"val_planner_MRR={planner_val_metrics['MRR']:.4f} | "
+                    f"val_planner_NDCG@{checkpoint_k}={planner_val_metrics[f'NDCG@{checkpoint_k}']:.4f} | "
+                    f"val_planner_HR@{checkpoint_k}={planner_val_metrics[f'HR@{checkpoint_k}']:.4f}"
+                )
+
         if val_loss < (best_val_loss - min_delta):
             best_val_loss = val_loss
-            best_state = {k: v.cpu() for k, v in model.state_dict().items()}
+            best_val_loss_state = {k: v.cpu() for k, v in model.state_dict().items()}
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
 
+        planner_val_mrr = "NA" if planner_val_metrics is None else f"{planner_val_metrics['MRR']:.4f}"
+        planner_val_ndcg = (
+            "NA" if planner_val_metrics is None else f"{planner_val_metrics[f'NDCG@{checkpoint_k}']:.4f}"
+        )
+        planner_val_hr = (
+            "NA" if planner_val_metrics is None else f"{planner_val_metrics[f'HR@{checkpoint_k}']:.4f}"
+        )
         print(
             f"Epoch {epoch + 1:02d}/{epochs} | "
             f"train_loss={train_loss:.4f} | train_token_acc={train_token_acc:.2f}% | "
             f"train_action_token_acc={train_action_token_acc:.2f}% | "
             f"val_loss={val_loss:.4f} | val_token_acc={val_token_acc:.2f}% | "
-            f"val_action_token_acc={val_action_token_acc:.2f}%"
+            f"val_action_token_acc={val_action_token_acc:.2f}% | "
+            f"val_planner_MRR={planner_val_mrr} | "
+            f"val_planner_NDCG@{checkpoint_k}={planner_val_ndcg} | "
+            f"val_planner_HR@{checkpoint_k}={planner_val_hr}"
         )
         if epochs_without_improvement >= patience:
             print(f"Early stopping: sin mejora de val_loss por {patience} epocas.")
             break
 
-    if best_state is not None:
-        model.load_state_dict(best_state)
+    if best_checkpoint_state is not None:
+        model.load_state_dict(best_checkpoint_state)
+        print(
+            "Checkpoint seleccionado por métrica de acción en val -> "
+            f"metric={checkpoint_metric_name}, epoch={best_checkpoint_epoch}, {best_checkpoint_aux}"
+        )
+    elif best_val_loss_state is not None:
+        model.load_state_dict(best_val_loss_state)
+        print("Checkpoint de fallback seleccionado por val_loss.")
 
     checkpoint = {
         "model_state_dict": model.state_dict(),
