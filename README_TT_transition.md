@@ -129,7 +129,23 @@ Objetivo:
 
 Estado:
 
-- pendiente.
+- completado.
+
+Implementacion actual:
+
+- [trajectory_transformer_train.py](/Users/pedro/Desktop/Transformers4Rec/src/models/trajectory_transformer_train.py)
+
+Caracteristicas implementadas:
+
+- planner por `beam search` sobre tokens de trayectoria;
+- planning condicionado por prefijo real observado;
+- score de plan basado en recompensa acumulada predicha + heuristica de valor (`RTG`) + regularizacion por log-prob;
+- ranking de acciones inducido por el mejor plan cuya primera accion coincide;
+- metricas de ranking de accion `HR@K`, `NDCG@K`, `MRR` comparables con DT.
+
+Nota operativa:
+
+- el planner quedo implementado pero desactivado por defecto (`CONFIG["planner_eval_enabled"]=False`) para evitar costos altos accidentales; se activa explicitamente cuando se quiere evaluar `TT-planner`.
 
 ### Bloque 5. Ajustar seleccion de checkpoint, metricas y compatibilidad con grid search/README
 
@@ -173,12 +189,13 @@ Estado actual:
 - dataset TT separado implementado;
 - artefactos TT generados y validados;
 - entrenamiento token-level TT implementado;
-- pendiente la evaluacion planner (Bloque 4) y ajustes finales de integracion (Bloque 5).
+- evaluacion `TT-planner` implementada;
+- pendiente bloque final de integracion y criterios de seleccion de checkpoint (Bloque 5).
 
 ## Siguiente paso recomendado
 
-Implementar el nuevo `src/models/trajectory_transformer_train.py` para que:
+Completar integracion final del Bloque 5:
 
-- lea `tt_dataset_{train,val,test}.pt`;
-- entrene un decoder autoregresivo causal sobre tokens;
-- deje listo el contrato que despues usara `TT-planner`.
+- definir criterio de seleccion de checkpoint orientado a metrica downstream de accion;
+- actualizar `grid_search_tt_dt.py` para el nuevo TT;
+- alinear README principal y flujo de ejecucion final.

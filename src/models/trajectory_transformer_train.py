@@ -1,6 +1,6 @@
 import os
 import random
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -26,9 +26,19 @@ CONFIG = {
     "grad_clip_norm": 1.0,
     "early_stopping_patience": 5,
     "early_stopping_min_delta": 1e-4,
-    "max_train_windows": None,  # int o None
-    "max_val_windows": None,  # int o None
-    "max_test_windows": None,  # int o None
+    "max_train_windows": None,  # int or None
+    "max_val_windows": None,  # int or None
+    "max_test_windows": None,  # int or None
+    "planner_eval_enabled": False,
+    "planner_horizon_transitions": 3,
+    "planner_beam_width": 8,
+    "planner_expand_candidates_per_beam": 8,
+    "planner_value_weight": 1.0,
+    "planner_logprob_weight": 1e-2,
+    "planner_eval_action_candidates": None,  # int or None; None => evalua todas las acciones
+    "planner_eval_max_trajectories": 150,  # int or None
+    "planner_eval_max_steps_per_traj": 20,  # int or None
+    "planner_topk": [5, 10],
 }
 
 
@@ -40,15 +50,16 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _resolve_paths() -> Tuple[str, str, str, str]:
+def _resolve_paths() -> Tuple[str, str, str, str, str]:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
     processed_dir = os.path.join(project_root, "data", "processed")
     train_path = os.path.join(processed_dir, "tt_dataset_train.pt")
     val_path = os.path.join(processed_dir, "tt_dataset_val.pt")
     test_path = os.path.join(processed_dir, "tt_dataset_test.pt")
+    discretizer_path = os.path.join(processed_dir, "tt_discretizer.pt")
     model_path = os.path.join(project_root, "models", "modelo_trajectory_transformer_tokens.pth")
-    return train_path, val_path, test_path, model_path
+    return train_path, val_path, test_path, discretizer_path, model_path
 
 
 def _load_split_tensor(path: str) -> Dict:
@@ -58,10 +69,33 @@ def _load_split_tensor(path: str) -> Dict:
             "Primero ejecuta src/data/build_tt_dataset.py."
         )
     data = torch.load(path)
-    required = ("token_trajectories", "transition_dim", "num_bins", "action_position", "stop_token_id")
+    required = (
+        "token_trajectories",
+        "transition_dim",
+        "num_bins",
+        "action_position",
+        "reward_position",
+        "value_position",
+        "stop_token_id",
+        "action_dim",
+    )
     missing = [key for key in required if key not in data]
     if missing:
         raise KeyError(f"El split {path} no contiene claves requeridas: {missing}")
+    return data
+
+
+def _load_discretizer(path: str) -> Dict:
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"No existe el discretizador TT: {path}. "
+            "Primero ejecuta src/data/build_tt_dataset.py."
+        )
+    data = torch.load(path)
+    required = ("reward_thresholds", "value_thresholds")
+    missing = [key for key in required if key not in data]
+    if missing:
+        raise KeyError(f"El discretizador {path} no contiene claves requeridas: {missing}")
     return data
 
 
@@ -197,9 +231,10 @@ def _action_target_mask(
     valid_mask: torch.Tensor,
     num_bins: int,
     action_position: int,
+    action_dim: int,
 ) -> torch.Tensor:
     action_low = int(action_position * num_bins)
-    action_high = int((action_position + 1) * num_bins)
+    action_high = int(action_low + action_dim)
     return valid_mask & (targets >= action_low) & (targets < action_high)
 
 
@@ -220,6 +255,7 @@ def run_epoch(
     grad_clip_norm: float,
     num_bins: int,
     action_position: int,
+    action_dim: int,
 ) -> Tuple[float, float, float]:
     train_mode = optimizer is not None
     model.train(train_mode)
@@ -255,6 +291,7 @@ def run_epoch(
                 valid_mask=valid_mask,
                 num_bins=num_bins,
                 action_position=action_position,
+                action_dim=action_dim,
             )
             action_token_acc = _safe_accuracy(pred, targets, action_mask)
 
@@ -274,11 +311,349 @@ def run_epoch(
     )
 
 
+class ScalarBinDecoder:
+    def __init__(self, thresholds: np.ndarray) -> None:
+        thresholds_np = np.asarray(thresholds, dtype=np.float32).reshape(-1)
+        if thresholds_np.size < 2:
+            raise ValueError("Se requieren al menos 2 thresholds para decodificar bins.")
+        self.thresholds = thresholds_np
+
+    def decode_bin(self, bin_idx: int) -> float:
+        idx = int(np.clip(bin_idx, 0, len(self.thresholds) - 1))
+        low = float(self.thresholds[idx])
+        high_idx = min(idx + 1, len(self.thresholds) - 1)
+        high = float(self.thresholds[high_idx])
+        return 0.5 * (low + high)
+
+
+class TrajectoryBeamPlanner:
+    def __init__(
+        self,
+        model: TrajectoryTransformerTokenModel,
+        device: torch.device,
+        num_bins: int,
+        action_dim: int,
+        transition_dim: int,
+        action_position: int,
+        reward_position: int,
+        value_position: int,
+        reward_decoder: ScalarBinDecoder,
+        value_decoder: ScalarBinDecoder,
+        beam_width: int,
+        expand_candidates_per_beam: int,
+        horizon_transitions: int,
+        value_weight: float,
+        logprob_weight: float,
+    ) -> None:
+        self.model = model
+        self.device = device
+        self.num_bins = int(num_bins)
+        self.action_dim = int(action_dim)
+        self.transition_dim = int(transition_dim)
+        self.action_position = int(action_position)
+        self.reward_position = int(reward_position)
+        self.value_position = int(value_position)
+        self.reward_decoder = reward_decoder
+        self.value_decoder = value_decoder
+        self.beam_width = int(max(1, beam_width))
+        self.expand_candidates_per_beam = int(max(1, expand_candidates_per_beam))
+        self.horizon_transitions = int(max(1, horizon_transitions))
+        self.value_weight = float(value_weight)
+        self.logprob_weight = float(logprob_weight)
+        self._all_slots = list(range(self.transition_dim))
+
+    def _planning_slots(self) -> List[int]:
+        slots = [self.action_position, self.reward_position, self.value_position]
+        for _ in range(self.horizon_transitions - 1):
+            slots.extend(self._all_slots)
+        return slots
+
+    def _next_logprobs(self, seq: torch.Tensor) -> torch.Tensor:
+        ctx = seq[-self.model.block_size :]
+        input_ids = ctx.unsqueeze(0).to(self.device)
+        attention_mask = torch.ones((1, input_ids.size(1)), dtype=torch.bool, device=self.device)
+        logits = self.model(input_ids=input_ids, attention_mask=attention_mask)[0, -1]
+        return torch.log_softmax(logits, dim=-1)
+
+    def _allowed_token_range(self, slot: int) -> Tuple[int, int]:
+        start = int(slot * self.num_bins)
+        if slot == self.action_position:
+            end = start + self.action_dim
+        else:
+            end = start + self.num_bins
+        return start, end
+
+    def _decode_scalar_token(self, token_id: int, slot: int) -> float:
+        slot_start = int(slot * self.num_bins)
+        bin_idx = int(token_id - slot_start)
+        if slot == self.reward_position:
+            return self.reward_decoder.decode_bin(bin_idx)
+        if slot == self.value_position:
+            return self.value_decoder.decode_bin(bin_idx)
+        return 0.0
+
+    def _beam_rank_score(self, reward_sum: float, last_value: float, logprob_sum: float) -> float:
+        return reward_sum + self.value_weight * last_value + self.logprob_weight * logprob_sum
+
+    @torch.no_grad()
+    def _plan_forced_action(self, context_tokens: torch.Tensor, forced_action: int) -> float:
+        forced_token = int(self.action_position * self.num_bins + forced_action)
+        context_tokens = context_tokens.long().to(self.device)
+        logprobs_first = self._next_logprobs(context_tokens)
+        forced_logprob = float(logprobs_first[forced_token].item())
+
+        initial_seq = torch.cat(
+            [context_tokens, torch.tensor([forced_token], dtype=torch.long, device=self.device)],
+            dim=0,
+        )
+        beams = [
+            {
+                "seq": initial_seq,
+                "logprob_sum": forced_logprob,
+                "reward_sum": 0.0,
+                "last_value": 0.0,
+            }
+        ]
+
+        planning_slots = self._planning_slots()
+        for slot in planning_slots[1:]:
+            start, end = self._allowed_token_range(slot)
+            candidates_next = []
+
+            for beam in beams:
+                logprobs = self._next_logprobs(beam["seq"])
+                local = logprobs[start:end]
+                topk = min(self.expand_candidates_per_beam, local.numel())
+                values, indices = torch.topk(local, k=topk)
+
+                for value, index in zip(values, indices):
+                    token_id = int(start + int(index.item()))
+                    lp = float(value.item())
+
+                    seq_new = torch.cat(
+                        [beam["seq"], torch.tensor([token_id], dtype=torch.long, device=self.device)],
+                        dim=0,
+                    )
+                    reward_sum = float(beam["reward_sum"])
+                    last_value = float(beam["last_value"])
+                    if slot == self.reward_position:
+                        reward_sum += self._decode_scalar_token(token_id, slot)
+                    elif slot == self.value_position:
+                        last_value = self._decode_scalar_token(token_id, slot)
+
+                    logprob_sum = float(beam["logprob_sum"]) + lp
+                    rank_score = self._beam_rank_score(reward_sum, last_value, logprob_sum)
+                    candidates_next.append(
+                        {
+                            "seq": seq_new,
+                            "logprob_sum": logprob_sum,
+                            "reward_sum": reward_sum,
+                            "last_value": last_value,
+                            "rank_score": rank_score,
+                        }
+                    )
+
+            candidates_next.sort(key=lambda x: x["rank_score"], reverse=True)
+            beams = candidates_next[: self.beam_width]
+            if not beams:
+                return -1e12
+
+        best = max(beams, key=lambda x: x["rank_score"])
+        return float(best["rank_score"])
+
+    @torch.no_grad()
+    def rank_actions(self, context_tokens: torch.Tensor, max_action_candidates: Optional[int] = None) -> np.ndarray:
+        context_tokens = context_tokens.long().to(self.device)
+        action_scores = np.full((self.action_dim,), -1e12, dtype=np.float32)
+
+        action_slot_start = int(self.action_position * self.num_bins)
+        action_slot_end = int(action_slot_start + self.action_dim)
+
+        first_logprobs = self._next_logprobs(context_tokens)
+        action_logprobs = first_logprobs[action_slot_start:action_slot_end]
+        action_order = torch.argsort(action_logprobs, descending=True).tolist()
+
+        if max_action_candidates is None or int(max_action_candidates) >= self.action_dim:
+            candidate_actions = list(range(self.action_dim))
+        else:
+            candidate_actions = [int(a) for a in action_order[: int(max_action_candidates)]]
+
+        for action in candidate_actions:
+            action_scores[action] = self._plan_forced_action(
+                context_tokens=context_tokens,
+                forced_action=action,
+            )
+
+        # Fallback para acciones no exploradas por planning: score local del primer token de accion.
+        # Esto mantiene ranking completo aun si se restringe max_action_candidates.
+        fallback_weight = 0.1
+        for action in range(self.action_dim):
+            if action_scores[action] > -1e11:
+                continue
+            action_scores[action] = float(fallback_weight * action_logprobs[action].item())
+
+        return action_scores
+
+
+def _action_id_from_action_token(token_id: int, action_position: int, num_bins: int, action_dim: int) -> int:
+    action_slot_start = int(action_position * num_bins)
+    action_idx = int(token_id - action_slot_start)
+    if action_idx < 0 or action_idx >= action_dim:
+        raise ValueError(f"Token {token_id} no pertenece al slot de accion valido.")
+    return action_idx
+
+
+@torch.no_grad()
+def collect_planner_action_scores(
+    planner: TrajectoryBeamPlanner,
+    split_data: Dict,
+    transition_dim: int,
+    action_position: int,
+    num_bins: int,
+    action_dim: int,
+    max_trajectories: Optional[int],
+    max_steps_per_traj: Optional[int],
+    max_action_candidates: Optional[int],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    token_trajectories: List[torch.Tensor] = split_data["token_trajectories"]
+    transition_lengths = split_data["transition_lengths"]
+
+    traj_limit = len(token_trajectories) if max_trajectories is None else min(len(token_trajectories), int(max_trajectories))
+    all_scores: List[torch.Tensor] = []
+    all_targets: List[int] = []
+
+    for traj_idx in range(traj_limit):
+        tokens = token_trajectories[traj_idx].long()
+        num_transitions = int(transition_lengths[traj_idx].item())
+        if num_transitions <= 0:
+            continue
+
+        step_limit = num_transitions if max_steps_per_traj is None else min(num_transitions, int(max_steps_per_traj))
+        for t in range(step_limit):
+            step_start = int(t * transition_dim)
+            action_token_index = int(step_start + action_position)
+            if action_token_index >= int(tokens.numel()):
+                continue
+
+            context_tokens = tokens[:action_token_index]
+            if context_tokens.numel() == 0:
+                continue
+
+            observed_action_token = int(tokens[action_token_index].item())
+            observed_action = _action_id_from_action_token(
+                token_id=observed_action_token,
+                action_position=action_position,
+                num_bins=num_bins,
+                action_dim=action_dim,
+            )
+
+            action_scores = planner.rank_actions(
+                context_tokens=context_tokens,
+                max_action_candidates=max_action_candidates,
+            )
+            all_scores.append(torch.tensor(action_scores, dtype=torch.float32))
+            all_targets.append(observed_action)
+
+    if not all_scores:
+        return torch.empty((0, action_dim), dtype=torch.float32), torch.empty((0,), dtype=torch.long)
+    return torch.stack(all_scores, dim=0), torch.tensor(all_targets, dtype=torch.long)
+
+
+def popularity_ranking_from_train_tokens(
+    split_data: Dict,
+    transition_dim: int,
+    action_position: int,
+    num_bins: int,
+    action_dim: int,
+) -> torch.Tensor:
+    counts = torch.zeros(action_dim, dtype=torch.long)
+    token_trajectories: List[torch.Tensor] = split_data["token_trajectories"]
+    transition_lengths = split_data["transition_lengths"]
+
+    for tokens, length_tensor in zip(token_trajectories, transition_lengths):
+        num_transitions = int(length_tensor.item())
+        for t in range(num_transitions):
+            action_idx = int(t * transition_dim + action_position)
+            if action_idx >= int(tokens.numel()):
+                continue
+            action_token = int(tokens[action_idx].item())
+            action_id = _action_id_from_action_token(action_token, action_position, num_bins, action_dim)
+            counts[action_id] += 1
+    return torch.argsort(counts, descending=True)
+
+
+def _dcg_gain(rank: int) -> float:
+    return 1.0 / np.log2(rank + 2.0)
+
+
+def topk_metrics_from_scores(
+    scores: torch.Tensor,
+    targets: torch.Tensor,
+    ks: Sequence[int],
+) -> Dict[str, float]:
+    if scores.numel() == 0 or targets.numel() == 0:
+        metrics = {f"HR@{k}": 0.0 for k in ks}
+        metrics.update({f"NDCG@{k}": 0.0 for k in ks})
+        metrics["MRR"] = 0.0
+        return metrics
+
+    ranking = torch.argsort(scores, dim=1, descending=True)
+    target_np = targets.numpy()
+    ranks = []
+    for i, tgt in enumerate(target_np):
+        row = ranking[i].numpy()
+        match = np.where(row == tgt)[0]
+        rank = int(match[0]) + 1 if len(match) else len(row) + 1
+        ranks.append(rank)
+    ranks = np.array(ranks, dtype=np.int64)
+
+    out: Dict[str, float] = {}
+    for k in ks:
+        hits = (ranks <= k).astype(np.float32)
+        ndcgs = np.array([_dcg_gain(r - 1) if r <= k else 0.0 for r in ranks], dtype=np.float32)
+        out[f"HR@{k}"] = float(hits.mean())
+        out[f"NDCG@{k}"] = float(ndcgs.mean())
+    out["MRR"] = float((1.0 / ranks).mean())
+    return out
+
+
+def topk_metrics_from_fixed_ranking(
+    ranking: torch.Tensor,
+    targets: torch.Tensor,
+    ks: Sequence[int],
+) -> Dict[str, float]:
+    if targets.numel() == 0:
+        metrics = {f"HR@{k}": 0.0 for k in ks}
+        metrics.update({f"NDCG@{k}": 0.0 for k in ks})
+        metrics["MRR"] = 0.0
+        return metrics
+
+    rank_map = torch.empty_like(ranking)
+    rank_map[ranking] = torch.arange(1, len(ranking) + 1)
+    ranks_np = rank_map[targets].numpy()
+
+    out: Dict[str, float] = {}
+    for k in ks:
+        hits = (ranks_np <= k).astype(np.float32)
+        ndcg_vals = np.array([_dcg_gain(r - 1) if r <= k else 0.0 for r in ranks_np], dtype=np.float32)
+        out[f"HR@{k}"] = float(hits.mean())
+        out[f"NDCG@{k}"] = float(ndcg_vals.mean())
+    out["MRR"] = float((1.0 / ranks_np).mean())
+    return out
+
+
+def format_metrics(title: str, metrics: Dict[str, float], ks: Iterable[int]) -> str:
+    ordered = [f"HR@{k}={metrics[f'HR@{k}']:.4f}" for k in ks]
+    ordered += [f"NDCG@{k}={metrics[f'NDCG@{k}']:.4f}" for k in ks]
+    ordered.append(f"MRR={metrics['MRR']:.4f}")
+    return f"{title}: " + " | ".join(ordered)
+
+
 def main() -> None:
     set_seed(int(CONFIG["seed"]))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    train_path, val_path, test_path, model_path = _resolve_paths()
+    train_path, val_path, test_path, discretizer_path, model_path = _resolve_paths()
     print(f"Cargando TT splits:\n- {train_path}\n- {val_path}\n- {test_path}")
 
     train_data = _load_split_tensor(train_path)
@@ -288,6 +663,9 @@ def main() -> None:
     transition_dim = int(train_data["transition_dim"])
     num_bins = int(train_data["num_bins"])
     action_position = int(train_data["action_position"])
+    reward_position = int(train_data["reward_position"])
+    value_position = int(train_data["value_position"])
+    action_dim = int(train_data["action_dim"])
     stop_token_id = int(train_data["stop_token_id"])
     global_vocab_size = int(train_data.get("global_vocab_size", stop_token_id + 1))
     pad_token_id = global_vocab_size
@@ -300,9 +678,10 @@ def main() -> None:
 
     print(
         "TT contrato -> "
-        f"transition_dim={transition_dim}, num_bins={num_bins}, "
-        f"action_position={action_position}, stop_token_id={stop_token_id}, "
-        f"global_vocab_size={global_vocab_size}, model_vocab_size={model_vocab_size}"
+        f"transition_dim={transition_dim}, num_bins={num_bins}, action_dim={action_dim}, "
+        f"action_pos={action_position}, reward_pos={reward_position}, value_pos={value_position}, "
+        f"stop_token_id={stop_token_id}, global_vocab_size={global_vocab_size}, "
+        f"model_vocab_size={model_vocab_size}"
     )
     print(
         "Ventanas -> "
@@ -377,6 +756,7 @@ def main() -> None:
             grad_clip_norm=float(CONFIG["grad_clip_norm"]),
             num_bins=num_bins,
             action_position=action_position,
+            action_dim=action_dim,
         )
         with torch.no_grad():
             val_loss, val_token_acc, val_action_token_acc = run_epoch(
@@ -388,6 +768,7 @@ def main() -> None:
                 grad_clip_norm=float(CONFIG["grad_clip_norm"]),
                 num_bins=num_bins,
                 action_position=action_position,
+                action_dim=action_dim,
             )
 
         if val_loss < (best_val_loss - min_delta):
@@ -416,7 +797,10 @@ def main() -> None:
         "config": dict(CONFIG),
         "transition_dim": transition_dim,
         "num_bins": num_bins,
+        "action_dim": action_dim,
         "action_position": action_position,
+        "reward_position": reward_position,
+        "value_position": value_position,
         "stop_token_id": stop_token_id,
         "global_vocab_size": global_vocab_size,
         "model_vocab_size": model_vocab_size,
@@ -436,6 +820,7 @@ def main() -> None:
             grad_clip_norm=float(CONFIG["grad_clip_norm"]),
             num_bins=num_bins,
             action_position=action_position,
+            action_dim=action_dim,
         )
     test_ppl = float(np.exp(min(test_loss, 20.0)))
 
@@ -446,6 +831,64 @@ def main() -> None:
         f"TT_token_acc={test_token_acc:.2f}% | "
         f"TT_action_token_acc={test_action_token_acc:.2f}%"
     )
+
+    if bool(CONFIG["planner_eval_enabled"]):
+        discretizer_data = _load_discretizer(discretizer_path)
+        reward_decoder = ScalarBinDecoder(discretizer_data["reward_thresholds"])
+        value_decoder = ScalarBinDecoder(discretizer_data["value_thresholds"])
+
+        planner = TrajectoryBeamPlanner(
+            model=model,
+            device=device,
+            num_bins=num_bins,
+            action_dim=action_dim,
+            transition_dim=transition_dim,
+            action_position=action_position,
+            reward_position=reward_position,
+            value_position=value_position,
+            reward_decoder=reward_decoder,
+            value_decoder=value_decoder,
+            beam_width=int(CONFIG["planner_beam_width"]),
+            expand_candidates_per_beam=int(CONFIG["planner_expand_candidates_per_beam"]),
+            horizon_transitions=int(CONFIG["planner_horizon_transitions"]),
+            value_weight=float(CONFIG["planner_value_weight"]),
+            logprob_weight=float(CONFIG["planner_logprob_weight"]),
+        )
+
+        planner_scores, planner_targets = collect_planner_action_scores(
+            planner=planner,
+            split_data=test_data,
+            transition_dim=transition_dim,
+            action_position=action_position,
+            num_bins=num_bins,
+            action_dim=action_dim,
+            max_trajectories=CONFIG["planner_eval_max_trajectories"],
+            max_steps_per_traj=CONFIG["planner_eval_max_steps_per_traj"],
+            max_action_candidates=CONFIG["planner_eval_action_candidates"],
+        )
+
+        topk = [int(k) for k in CONFIG["planner_topk"]]
+        tt_planner_metrics = topk_metrics_from_scores(planner_scores, planner_targets, topk)
+        pop_ranking = popularity_ranking_from_train_tokens(
+            split_data=train_data,
+            transition_dim=transition_dim,
+            action_position=action_position,
+            num_bins=num_bins,
+            action_dim=action_dim,
+        )
+        pop_metrics = topk_metrics_from_fixed_ranking(pop_ranking, planner_targets, topk)
+
+        print("\n=== Evaluacion Test (TT-planner) ===")
+        print(
+            "Planner setup -> "
+            f"horizon={int(CONFIG['planner_horizon_transitions'])}, "
+            f"beam_width={int(CONFIG['planner_beam_width'])}, "
+            f"expand_per_beam={int(CONFIG['planner_expand_candidates_per_beam'])}, "
+            f"max_action_candidates={CONFIG['planner_eval_action_candidates']}, "
+            f"eval_samples={int(planner_targets.numel())}"
+        )
+        print(format_metrics("TrajectoryTransformerPlanner", tt_planner_metrics, topk))
+        print(format_metrics("Popularity", pop_metrics, topk))
 
 
 if __name__ == "__main__":
