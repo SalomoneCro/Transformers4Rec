@@ -75,7 +75,8 @@ Contrato actual del dataset TT:
 - `observation_dim = 25`
 - `action_dim = 47`
 - `transition_dim = 28`
-- `vocab_size = 100`
+- `local_vocab_size = 100` (bins por slot)
+- `global_vocab_size = 2801` (tokens reales de trayectoria, incluyendo `stop`)
 - `stop_token_id = 2800`
 - layout por transicion:
   - posiciones `0..24`: estado discretizado
@@ -101,7 +102,19 @@ Objetivo:
 
 Estado:
 
-- pendiente.
+- completado.
+
+Implementacion actual:
+
+- [trajectory_transformer_train.py](/Users/pedro/Desktop/Transformers4Rec/src/models/trajectory_transformer_train.py)
+
+Caracteristicas implementadas:
+
+- consume `tt_dataset_{train,val,test}.pt`;
+- construye ventanas autoregresivas de tokens (`input -> next-token target`);
+- usa decoder causal tipo GPT (self-attention enmascarada);
+- entrena con `CrossEntropyLoss(ignore_index=-100)`;
+- guarda checkpoint con metadatos del contrato TT.
 
 ### Bloque 4. Implementar evaluacion TT-planner con beam search y ranking de primera accion
 
@@ -159,7 +172,8 @@ Estado actual:
 
 - dataset TT separado implementado;
 - artefactos TT generados y validados;
-- pendiente la reescritura del modelo y la evaluacion planner.
+- entrenamiento token-level TT implementado;
+- pendiente la evaluacion planner (Bloque 4) y ajustes finales de integracion (Bloque 5).
 
 ## Siguiente paso recomendado
 

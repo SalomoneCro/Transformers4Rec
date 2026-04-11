@@ -60,6 +60,8 @@ def _build_split_payload(
         transition_lengths.append(trajectory.length)
         token_lengths.append(int(token_tensor.numel()))
 
+    global_vocab_size = discretizer.stop_token_id + 1
+
     return {
         "split_name": split_name,
         "source_indices": torch.tensor(split_indices, dtype=torch.long),
@@ -70,7 +72,9 @@ def _build_split_payload(
         "max_transition_length": int(max(transition_lengths) if transition_lengths else 0),
         "max_token_length": int(max(token_lengths) if token_lengths else 0),
         "num_bins": discretizer.num_bins,
-        "vocab_size": discretizer.num_bins,
+        "vocab_size": global_vocab_size,
+        "global_vocab_size": global_vocab_size,
+        "local_vocab_size": discretizer.num_bins,
         "action_dim": discretizer.action_dim,
         "observation_dim": discretizer.observation_dim,
         "transition_dim": discretizer.transition_dim,

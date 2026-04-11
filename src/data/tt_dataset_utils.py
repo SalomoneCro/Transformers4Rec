@@ -186,9 +186,12 @@ class TTDiscretizer:
         return tokens
 
     def to_payload(self) -> Dict:
+        global_vocab_size = self.stop_token_id + 1
         return {
             "num_bins": self.num_bins,
-            "vocab_size": self.num_bins,
+            "vocab_size": global_vocab_size,
+            "global_vocab_size": global_vocab_size,
+            "local_vocab_size": self.num_bins,
             "action_dim": self.action_dim,
             "observation_dim": self.observation_dim,
             "transition_dim": self.transition_dim,

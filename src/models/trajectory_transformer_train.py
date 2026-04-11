@@ -1,12 +1,12 @@
 import os
 import random
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, Dataset
 
 # =========================
 # PANEL DE CONTROL
@@ -17,15 +17,18 @@ CONFIG = {
     "batch_size": 128,
     "lr": 3e-4,
     "weight_decay": 1e-4,
-    "d_model": 128,
-    "num_layers": 3,
+    "d_model": 256,
+    "num_layers": 4,
     "num_heads": 4,
     "dropout": 0.1,
-    "max_context_len": 20,
-    "topk": [5, 10],
+    "context_transitions": 20,
+    "window_stride_transitions": 10,
     "grad_clip_norm": 1.0,
     "early_stopping_patience": 5,
     "early_stopping_min_delta": 1e-4,
+    "max_train_windows": None,  # int o None
+    "max_val_windows": None,  # int o None
+    "max_test_windows": None,  # int o None
 }
 
 
@@ -41,262 +44,234 @@ def _resolve_paths() -> Tuple[str, str, str, str]:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
     processed_dir = os.path.join(project_root, "data", "processed")
-    train_path = os.path.join(processed_dir, "tensor_dataset_train.pt")
-    val_path = os.path.join(processed_dir, "tensor_dataset_val.pt")
-    test_path = os.path.join(processed_dir, "tensor_dataset_test.pt")
-    model_path = os.path.join(project_root, "models", "modelo_trajectory_transformer.pth")
+    train_path = os.path.join(processed_dir, "tt_dataset_train.pt")
+    val_path = os.path.join(processed_dir, "tt_dataset_val.pt")
+    test_path = os.path.join(processed_dir, "tt_dataset_test.pt")
+    model_path = os.path.join(project_root, "models", "modelo_trajectory_transformer_tokens.pth")
     return train_path, val_path, test_path, model_path
 
 
-def _load_split_tensor(path: str) -> Dict[str, torch.Tensor]:
+def _load_split_tensor(path: str) -> Dict:
     if not os.path.exists(path):
         raise FileNotFoundError(
-            f"No existe el split tensorizado: {path}. "
-            "Primero ejecuta behavior_cloning_train.py para generar los splits persistidos."
+            f"No existe el split TT: {path}. "
+            "Primero ejecuta src/data/build_tt_dataset.py."
         )
-    return torch.load(path)
+    data = torch.load(path)
+    required = ("token_trajectories", "transition_dim", "num_bins", "action_position", "stop_token_id")
+    missing = [key for key in required if key not in data]
+    if missing:
+        raise KeyError(f"El split {path} no contiene claves requeridas: {missing}")
+    return data
 
 
-def _build_loader(split_data: Dict[str, torch.Tensor], batch_size: int, shuffle: bool) -> DataLoader:
-    states = split_data["states"].float()
-    actions = split_data["actions"].long()
-    masks = split_data["attention_mask"].float()
-    dataset = TensorDataset(states, actions, masks)
-    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
-
-
-class TrajectoryTransformer(nn.Module):
+class TokenWindowDataset(Dataset):
     def __init__(
         self,
-        state_dim: int,
-        act_dim: int,
+        split_data: Dict,
+        block_size: int,
+        stride_tokens: int,
+        pad_token_id: int,
+        max_windows: Optional[int] = None,
+    ) -> None:
+        super().__init__()
+        self.token_trajectories: List[torch.Tensor] = split_data["token_trajectories"]
+        self.block_size = int(block_size)
+        self.stride_tokens = int(max(1, stride_tokens))
+        self.pad_token_id = int(pad_token_id)
+        self.index_map: List[Tuple[int, int]] = self._build_index_map()
+
+        if max_windows is not None and len(self.index_map) > int(max_windows):
+            selected = np.linspace(0, len(self.index_map) - 1, num=int(max_windows), dtype=np.int64)
+            self.index_map = [self.index_map[int(i)] for i in selected]
+
+        if not self.index_map:
+            raise ValueError("No hay ventanas validas para entrenar/evaluar TT.")
+
+    def _build_index_map(self) -> List[Tuple[int, int]]:
+        index_map: List[Tuple[int, int]] = []
+        for traj_idx, token_tensor in enumerate(self.token_trajectories):
+            length = int(token_tensor.numel())
+            if length < 2:
+                continue
+            last_start = max(0, length - 2)
+            starts = list(range(0, last_start + 1, self.stride_tokens))
+            if starts[-1] != last_start:
+                starts.append(last_start)
+            for start in starts:
+                index_map.append((traj_idx, int(start)))
+        return index_map
+
+    def __len__(self) -> int:
+        return len(self.index_map)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        traj_idx, start = self.index_map[idx]
+        tokens = self.token_trajectories[traj_idx].long()
+        chunk = tokens[start : start + self.block_size + 1]
+        chunk_len = int(chunk.numel())
+        valid_len = max(0, min(self.block_size, chunk_len - 1))
+
+        input_ids = torch.full((self.block_size,), fill_value=self.pad_token_id, dtype=torch.long)
+        targets = torch.full((self.block_size,), fill_value=-100, dtype=torch.long)
+        valid_mask = torch.zeros((self.block_size,), dtype=torch.bool)
+
+        if valid_len > 0:
+            input_ids[:valid_len] = chunk[:-1][:valid_len]
+            targets[:valid_len] = chunk[1:][:valid_len]
+            valid_mask[:valid_len] = True
+
+        return input_ids, targets, valid_mask
+
+
+class TrajectoryTransformerTokenModel(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int,
         d_model: int,
         num_layers: int,
         num_heads: int,
         dropout: float,
-        max_context_len: int,
+        block_size: int,
+        pad_token_id: int,
     ) -> None:
         super().__init__()
-        self.act_dim = act_dim
-        self.start_action_id = act_dim
+        self.vocab_size = int(vocab_size)
+        self.d_model = int(d_model)
+        self.block_size = int(block_size)
+        self.pad_token_id = int(pad_token_id)
 
-        self.state_proj = nn.Linear(state_dim, d_model)
-        self.action_embed = nn.Embedding(act_dim + 1, d_model)
-        self.pos_embed = nn.Embedding(max_context_len, d_model)
-        self.input_ln = nn.LayerNorm(d_model)
+        self.token_embed = nn.Embedding(self.vocab_size, self.d_model, padding_idx=self.pad_token_id)
+        self.pos_embed = nn.Embedding(self.block_size, self.d_model)
+        self.embed_ln = nn.LayerNorm(self.d_model)
 
         encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
+            d_model=self.d_model,
             nhead=num_heads,
-            dim_feedforward=4 * d_model,
+            dim_feedforward=4 * self.d_model,
             dropout=dropout,
             batch_first=True,
             activation="gelu",
         )
         self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.out = nn.Linear(d_model, act_dim)
+        self.lm_head = nn.Linear(self.d_model, self.vocab_size)
 
     def _causal_mask(self, seq_len: int, device: torch.device) -> torch.Tensor:
-        # bool mask: True = posición bloqueada (evita warning por tipos mezclados)
         return torch.triu(
             torch.ones((seq_len, seq_len), dtype=torch.bool, device=device),
             diagonal=1,
         )
 
-    def forward(self, states: torch.Tensor, actions: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
-        batch_size, seq_len, _ = states.shape
-        device = states.device
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        batch_size, seq_len = input_ids.shape
+        if seq_len > self.block_size:
+            raise ValueError(f"seq_len={seq_len} excede block_size={self.block_size}")
 
-        valid_mask = padding_mask
-        key_padding_mask = ~valid_mask.squeeze(-1).bool()
+        pos_ids = torch.arange(seq_len, device=input_ids.device).unsqueeze(0).expand(batch_size, seq_len)
+        x = self.token_embed(input_ids) + self.pos_embed(pos_ids)
+        x = self.embed_ln(x)
+        x = x * attention_mask.unsqueeze(-1).float()
 
-        # teacher forcing shifted right: a_{t-1} -> predice a_t
-        prev_actions = torch.full(
-            (batch_size, seq_len),
-            fill_value=self.start_action_id,
-            dtype=torch.long,
-            device=device,
-        )
-        prev_actions[:, 1:] = actions[:, :-1]
-
-        pos_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, seq_len)
-        x = self.state_proj(states) + self.action_embed(prev_actions) + self.pos_embed(pos_ids)
-        x = self.input_ln(x)
-        # Aplicamos padding directamente sobre embeddings para evitar ruido de posiciones no reales.
-        x = x * valid_mask
-
-        causal_mask = self._causal_mask(seq_len, device=device)
-        # Con padding a la derecha, las posiciones padded quedan en el futuro del tramo real.
-        # Eso permite combinar causal mask + key padding mask sin dejar queries válidos sin contexto.
-        h = self.encoder(
+        hidden = self.encoder(
             x,
-            mask=causal_mask,
-            src_key_padding_mask=key_padding_mask,
+            mask=self._causal_mask(seq_len, input_ids.device),
+            src_key_padding_mask=~attention_mask.bool(),
         )
-        h = h * valid_mask
-        logits = self.out(h)
-        return logits
+        hidden = hidden * attention_mask.unsqueeze(-1).float()
+        return self.lm_head(hidden)
 
 
-def _flatten_valid_positions(
-    logits: torch.Tensor,
-    actions: torch.Tensor,
-    masks: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    logits_flat = logits.view(-1, logits.size(-1))
-    targets_flat = actions.view(-1).long()
-    valid_idx = masks.view(-1) > 0
-    return logits_flat[valid_idx], targets_flat[valid_idx]
+def _prepare_batch(
+    batch: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    input_ids, targets, valid_mask = batch
+    input_ids = input_ids.to(device)
+    targets = targets.to(device)
+    valid_mask = valid_mask.to(device)
+    return input_ids, targets, valid_mask
 
 
-def train_one_epoch(
+def _action_target_mask(
+    targets: torch.Tensor,
+    valid_mask: torch.Tensor,
+    num_bins: int,
+    action_position: int,
+) -> torch.Tensor:
+    action_low = int(action_position * num_bins)
+    action_high = int((action_position + 1) * num_bins)
+    return valid_mask & (targets >= action_low) & (targets < action_high)
+
+
+def _safe_accuracy(pred: torch.Tensor, targets: torch.Tensor, mask: torch.Tensor) -> float:
+    total = int(mask.sum().item())
+    if total == 0:
+        return 0.0
+    correct = int((pred[mask] == targets[mask]).sum().item())
+    return 100.0 * correct / total
+
+
+def run_epoch(
     model: nn.Module,
     loader: DataLoader,
-    optimizer: optim.Optimizer,
+    optimizer: Optional[optim.Optimizer],
     criterion: nn.Module,
     device: torch.device,
     grad_clip_norm: float,
-) -> Tuple[float, float]:
-    model.train()
+    num_bins: int,
+    action_position: int,
+) -> Tuple[float, float, float]:
+    train_mode = optimizer is not None
+    model.train(train_mode)
+
     total_loss = 0.0
-    total_correct = 0
-    total_count = 0
+    total_token_acc = 0.0
+    total_action_token_acc = 0.0
+    batches = 0
     skipped_non_finite = 0
 
-    for states, actions, masks in loader:
-        states = torch.nan_to_num(states.to(device), nan=0.0, posinf=0.0, neginf=0.0)
-        actions = actions.squeeze(-1).to(device)
-        masks = masks.to(device)
+    for batch in loader:
+        input_ids, targets, valid_mask = _prepare_batch(batch, device)
 
-        optimizer.zero_grad()
-        logits = model(states, actions, masks)
-        logits_valid, targets_valid = _flatten_valid_positions(logits, actions, masks)
-        if targets_valid.numel() == 0:
-            continue
+        if train_mode:
+            optimizer.zero_grad()
 
-        loss = criterion(logits_valid, targets_valid)
+        logits = model(input_ids=input_ids, attention_mask=valid_mask)
+        loss = criterion(logits.view(-1, logits.size(-1)), targets.view(-1))
         if not torch.isfinite(loss):
             skipped_non_finite += 1
             continue
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
-        optimizer.step()
 
-        total_loss += loss.item()
-        pred = logits_valid.argmax(dim=1)
-        total_correct += (pred == targets_valid).sum().item()
-        total_count += targets_valid.numel()
+        if train_mode:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
+            optimizer.step()
+
+        with torch.no_grad():
+            pred = logits.argmax(dim=-1)
+            token_acc = _safe_accuracy(pred, targets, valid_mask)
+            action_mask = _action_target_mask(
+                targets=targets,
+                valid_mask=valid_mask,
+                num_bins=num_bins,
+                action_position=action_position,
+            )
+            action_token_acc = _safe_accuracy(pred, targets, action_mask)
+
+        total_loss += float(loss.item())
+        total_token_acc += token_acc
+        total_action_token_acc += action_token_acc
+        batches += 1
 
     if skipped_non_finite > 0:
-        print(f"⚠️ Batches omitidos por loss no finita: {skipped_non_finite}")
-    return total_loss / max(1, len(loader)), (100.0 * total_correct / max(1, total_count))
+        print(f"WARNING: batches omitidos por loss no finita: {skipped_non_finite}")
 
-
-@torch.no_grad()
-def collect_eval_logits(
-    model: nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    model.eval()
-    all_logits: List[torch.Tensor] = []
-    all_targets: List[torch.Tensor] = []
-
-    for states, actions, masks in loader:
-        states = torch.nan_to_num(states.to(device), nan=0.0, posinf=0.0, neginf=0.0)
-        actions = actions.squeeze(-1).to(device)
-        masks = masks.to(device)
-
-        logits = model(states, actions, masks)
-        logits_valid, targets_valid = _flatten_valid_positions(logits, actions, masks)
-        if targets_valid.numel() == 0:
-            continue
-
-        all_logits.append(logits_valid.cpu())
-        all_targets.append(targets_valid.cpu())
-
-    if not all_logits:
-        return torch.empty(0, 0), torch.empty(0, dtype=torch.long)
-    return torch.cat(all_logits, dim=0), torch.cat(all_targets, dim=0)
-
-
-def _dcg_gain(rank: int) -> float:
-    return 1.0 / np.log2(rank + 2.0)
-
-
-def topk_metrics_from_logits(
-    logits: torch.Tensor,
-    targets: torch.Tensor,
-    ks: Sequence[int],
-) -> Dict[str, float]:
-    if logits.numel() == 0 or targets.numel() == 0:
-        metrics = {f"HR@{k}": 0.0 for k in ks}
-        metrics.update({f"NDCG@{k}": 0.0 for k in ks})
-        metrics["MRR"] = 0.0
-        return metrics
-
-    ranking = torch.argsort(logits, dim=1, descending=True)
-    target_np = targets.numpy()
-    ranks = []
-    for i, tgt in enumerate(target_np):
-        row = ranking[i].numpy()
-        match = np.where(row == tgt)[0]
-        rank = int(match[0]) + 1 if len(match) else len(row) + 1
-        ranks.append(rank)
-    ranks = np.array(ranks, dtype=np.int64)
-
-    out: Dict[str, float] = {}
-    for k in ks:
-        hits = (ranks <= k).astype(np.float32)
-        ndcgs = np.array([_dcg_gain(r - 1) if r <= k else 0.0 for r in ranks], dtype=np.float32)
-        out[f"HR@{k}"] = float(hits.mean())
-        out[f"NDCG@{k}"] = float(ndcgs.mean())
-    out["MRR"] = float((1.0 / ranks).mean())
-    return out
-
-
-def popularity_ranking_from_train(loader: DataLoader, num_actions: int) -> torch.Tensor:
-    counts = torch.zeros(num_actions, dtype=torch.long)
-    for _, actions, masks in loader:
-        actions = actions.squeeze(-1)
-        valid = masks.view(-1) > 0
-        y = actions.view(-1)[valid]
-        if y.numel() == 0:
-            continue
-        counts += torch.bincount(y, minlength=num_actions)
-    return torch.argsort(counts, descending=True)
-
-
-def topk_metrics_from_fixed_ranking(
-    ranking: torch.Tensor,
-    targets: torch.Tensor,
-    ks: Sequence[int],
-) -> Dict[str, float]:
-    if targets.numel() == 0:
-        metrics = {f"HR@{k}": 0.0 for k in ks}
-        metrics.update({f"NDCG@{k}": 0.0 for k in ks})
-        metrics["MRR"] = 0.0
-        return metrics
-
-    rank_map = torch.empty_like(ranking)
-    rank_map[ranking] = torch.arange(1, len(ranking) + 1)
-    ranks_np = rank_map[targets].numpy()
-
-    out: Dict[str, float] = {}
-    for k in ks:
-        hits = (ranks_np <= k).astype(np.float32)
-        ndcg_vals = np.array([_dcg_gain(r - 1) if r <= k else 0.0 for r in ranks_np], dtype=np.float32)
-        out[f"HR@{k}"] = float(hits.mean())
-        out[f"NDCG@{k}"] = float(ndcg_vals.mean())
-    out["MRR"] = float((1.0 / ranks_np).mean())
-    return out
-
-
-def format_metrics(title: str, metrics: Dict[str, float], ks: Iterable[int]) -> str:
-    ordered = [f"HR@{k}={metrics[f'HR@{k}']:.4f}" for k in ks]
-    ordered += [f"NDCG@{k}={metrics[f'NDCG@{k}']:.4f}" for k in ks]
-    ordered.append(f"MRR={metrics['MRR']:.4f}")
-    return f"{title}: " + " | ".join(ordered)
+    denom = max(1, batches)
+    return (
+        total_loss / denom,
+        total_token_acc / denom,
+        total_action_token_acc / denom,
+    )
 
 
 def main() -> None:
@@ -304,43 +279,85 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     train_path, val_path, test_path, model_path = _resolve_paths()
-    print(f"📂 Cargando splits persistidos:\n- {train_path}\n- {val_path}\n- {test_path}")
+    print(f"Cargando TT splits:\n- {train_path}\n- {val_path}\n- {test_path}")
 
     train_data = _load_split_tensor(train_path)
     val_data = _load_split_tensor(val_path)
     test_data = _load_split_tensor(test_path)
 
-    state_dim = int(train_data["state_dim"])
-    act_dim = int(train_data["act_dim"])
-    seq_len = int(train_data["states"].shape[1])
+    transition_dim = int(train_data["transition_dim"])
+    num_bins = int(train_data["num_bins"])
+    action_position = int(train_data["action_position"])
+    stop_token_id = int(train_data["stop_token_id"])
+    global_vocab_size = int(train_data.get("global_vocab_size", stop_token_id + 1))
+    pad_token_id = global_vocab_size
+    model_vocab_size = global_vocab_size + 1
+
+    context_transitions = int(CONFIG["context_transitions"])
+    block_size = context_transitions * transition_dim
+    stride_transitions = int(CONFIG["window_stride_transitions"])
+    stride_tokens = max(1, stride_transitions * transition_dim)
+
     print(
-        "Dimensiones -> "
-        f"state_dim={state_dim}, act_dim={act_dim}, context_len={seq_len}"
+        "TT contrato -> "
+        f"transition_dim={transition_dim}, num_bins={num_bins}, "
+        f"action_position={action_position}, stop_token_id={stop_token_id}, "
+        f"global_vocab_size={global_vocab_size}, model_vocab_size={model_vocab_size}"
+    )
+    print(
+        "Ventanas -> "
+        f"context_transitions={context_transitions}, block_size_tokens={block_size}, "
+        f"stride_tokens={stride_tokens}"
     )
 
-    max_context = max(int(CONFIG["max_context_len"]), seq_len)
-    model = TrajectoryTransformer(
-        state_dim=state_dim,
-        act_dim=act_dim,
+    train_dataset = TokenWindowDataset(
+        split_data=train_data,
+        block_size=block_size,
+        stride_tokens=stride_tokens,
+        pad_token_id=pad_token_id,
+        max_windows=CONFIG["max_train_windows"],
+    )
+    val_dataset = TokenWindowDataset(
+        split_data=val_data,
+        block_size=block_size,
+        stride_tokens=stride_tokens,
+        pad_token_id=pad_token_id,
+        max_windows=CONFIG["max_val_windows"],
+    )
+    test_dataset = TokenWindowDataset(
+        split_data=test_data,
+        block_size=block_size,
+        stride_tokens=stride_tokens,
+        pad_token_id=pad_token_id,
+        max_windows=CONFIG["max_test_windows"],
+    )
+
+    batch_size = int(CONFIG["batch_size"])
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+
+    print(
+        "Windows por split -> "
+        f"train={len(train_dataset)}, val={len(val_dataset)}, test={len(test_dataset)}"
+    )
+
+    model = TrajectoryTransformerTokenModel(
+        vocab_size=model_vocab_size,
         d_model=int(CONFIG["d_model"]),
         num_layers=int(CONFIG["num_layers"]),
         num_heads=int(CONFIG["num_heads"]),
         dropout=float(CONFIG["dropout"]),
-        max_context_len=max_context,
+        block_size=block_size,
+        pad_token_id=pad_token_id,
     ).to(device)
-
-    batch_size = int(CONFIG["batch_size"])
-    topk = [int(k) for k in CONFIG["topk"]]
-    train_loader = _build_loader(train_data, batch_size=batch_size, shuffle=True)
-    val_loader = _build_loader(val_data, batch_size=batch_size, shuffle=False)
-    test_loader = _build_loader(test_data, batch_size=batch_size, shuffle=False)
 
     optimizer = optim.AdamW(
         model.parameters(),
         lr=float(CONFIG["lr"]),
         weight_decay=float(CONFIG["weight_decay"]),
     )
-    criterion = nn.CrossEntropyLoss()
+    criterion = nn.CrossEntropyLoss(ignore_index=-100)
 
     best_val_loss = float("inf")
     best_state = None
@@ -349,23 +366,29 @@ def main() -> None:
     min_delta = float(CONFIG["early_stopping_min_delta"])
 
     epochs = int(CONFIG["epochs"])
-    print(f"🚀 Entrenando Trajectory Transformer por {epochs} épocas...")
+    print(f"Entrenando TT token-level por {epochs} epocas...")
     for epoch in range(epochs):
-        train_loss, train_acc = train_one_epoch(
-            model,
-            train_loader,
-            optimizer,
-            criterion,
-            device,
+        train_loss, train_token_acc, train_action_token_acc = run_epoch(
+            model=model,
+            loader=train_loader,
+            optimizer=optimizer,
+            criterion=criterion,
+            device=device,
             grad_clip_norm=float(CONFIG["grad_clip_norm"]),
+            num_bins=num_bins,
+            action_position=action_position,
         )
-        val_logits, val_targets = collect_eval_logits(model, val_loader, device)
-        if val_targets.numel() == 0:
-            val_loss = float("inf")
-        elif not torch.isfinite(val_logits).all():
-            val_loss = float("inf")
-        else:
-            val_loss = criterion(val_logits, val_targets).item()
+        with torch.no_grad():
+            val_loss, val_token_acc, val_action_token_acc = run_epoch(
+                model=model,
+                loader=val_loader,
+                optimizer=None,
+                criterion=criterion,
+                device=device,
+                grad_clip_norm=float(CONFIG["grad_clip_norm"]),
+                num_bins=num_bins,
+                action_position=action_position,
+            )
 
         if val_loss < (best_val_loss - min_delta):
             best_val_loss = val_loss
@@ -376,30 +399,53 @@ def main() -> None:
 
         print(
             f"Epoch {epoch + 1:02d}/{epochs} | "
-            f"train_loss={train_loss:.4f} | train_acc={train_acc:.2f}% | val_loss={val_loss:.4f}"
+            f"train_loss={train_loss:.4f} | train_token_acc={train_token_acc:.2f}% | "
+            f"train_action_token_acc={train_action_token_acc:.2f}% | "
+            f"val_loss={val_loss:.4f} | val_token_acc={val_token_acc:.2f}% | "
+            f"val_action_token_acc={val_action_token_acc:.2f}%"
         )
         if epochs_without_improvement >= patience:
-            print(
-                "⏹️ Early stopping activado: "
-                f"sin mejora de val_loss por {patience} épocas."
-            )
+            print(f"Early stopping: sin mejora de val_loss por {patience} epocas.")
             break
 
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    torch.save(model.state_dict(), model_path)
-    print(f"💾 Modelo guardado en: {model_path}")
+    checkpoint = {
+        "model_state_dict": model.state_dict(),
+        "config": dict(CONFIG),
+        "transition_dim": transition_dim,
+        "num_bins": num_bins,
+        "action_position": action_position,
+        "stop_token_id": stop_token_id,
+        "global_vocab_size": global_vocab_size,
+        "model_vocab_size": model_vocab_size,
+        "pad_token_id": pad_token_id,
+        "block_size": block_size,
+    }
+    torch.save(checkpoint, model_path)
+    print(f"Modelo guardado en: {model_path}")
 
-    test_logits, test_targets = collect_eval_logits(model, test_loader, device)
-    tt_metrics = topk_metrics_from_logits(test_logits, test_targets, topk)
+    with torch.no_grad():
+        test_loss, test_token_acc, test_action_token_acc = run_epoch(
+            model=model,
+            loader=test_loader,
+            optimizer=None,
+            criterion=criterion,
+            device=device,
+            grad_clip_norm=float(CONFIG["grad_clip_norm"]),
+            num_bins=num_bins,
+            action_position=action_position,
+        )
+    test_ppl = float(np.exp(min(test_loss, 20.0)))
 
-    popularity_rank = popularity_ranking_from_train(train_loader, num_actions=act_dim)
-    pop_metrics = topk_metrics_from_fixed_ranking(popularity_rank, test_targets, topk)
-
-    print("\n=== Evaluación Test ===")
-    print(format_metrics("TrajectoryTransformer", tt_metrics, topk))
-    print(format_metrics("Popularity", pop_metrics, topk))
+    print("\n=== Evaluacion Test (token-level) ===")
+    print(
+        f"TT_token_loss={test_loss:.4f} | "
+        f"TT_token_ppl={test_ppl:.4f} | "
+        f"TT_token_acc={test_token_acc:.2f}% | "
+        f"TT_action_token_acc={test_action_token_acc:.2f}%"
+    )
 
 
 if __name__ == "__main__":
