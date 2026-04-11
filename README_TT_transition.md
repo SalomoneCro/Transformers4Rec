@@ -157,12 +157,14 @@ Objetivo:
 
 Estado:
 
-- en progreso.
+- completado.
 
 Avance implementado:
 
 - `Decision Transformer` y `Trajectory Transformer` ahora mantienen `early stopping` por `val_loss`, pero seleccionan el checkpoint final por metrica de accion en `val` (configurable).
 - esto reduce la inestabilidad del corte (senal suave) sin perder alineacion con el objetivo downstream de recomendacion.
+- `grid_search_tt_dt.py` fue migrado al TT token-level/planner y ahora usa espacios de busqueda separados por modelo.
+- `README.md` principal fue alineado al flujo nuevo de TT (`build_tt_dataset.py`, checkpoint token-level y evaluacion planner).
 
 ## Decisiones de diseno ya tomadas
 
@@ -196,11 +198,14 @@ Estado actual:
 - entrenamiento token-level TT implementado;
 - evaluacion `TT-planner` implementada;
 - seleccion de checkpoint por metrica downstream en `val` implementada para DT y TT;
-- pendiente actualizar `grid_search_tt_dt.py` y alinear README principal (Bloque 5).
+- `grid_search_tt_dt.py` alineado al TT nuevo;
+- README principal alineado al flujo actualizado;
+- bloques 1..5 completos en esta rama de transicion.
 
 ## Siguiente paso recomendado
 
-Completar integracion final del Bloque 5:
+Siguiente foco recomendado:
 
-- actualizar `grid_search_tt_dt.py` para el nuevo TT;
-- alinear README principal y flujo de ejecucion final.
+- estabilizar costos/tiempos de evaluacion planner para corridas largas;
+- correr grid search completo con rangos finales de hiperparametros;
+- preparar PR de merge a `main` con resultados comparativos finales.

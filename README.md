@@ -84,6 +84,21 @@ Este script:
   - `data/processed/tensor_dataset_val.pt`
   - `data/processed/tensor_dataset_test.pt`
 
+### 3b) Generar dataset tokenizado para Trajectory Transformer (paper-near)
+
+```bash
+python src/data/build_tt_dataset.py
+```
+
+Este script:
+- reutiliza el mismo `splits_temporal.json` para mantener comparabilidad con BC/DT
+- ajusta discretización solo con `train`
+- guarda:
+  - `data/processed/tt_discretizer.pt`
+  - `data/processed/tt_dataset_train.pt`
+  - `data/processed/tt_dataset_val.pt`
+  - `data/processed/tt_dataset_test.pt`
+
 ### 4) Entrenar baseline BC
 
 ```bash
@@ -100,10 +115,12 @@ python src/models/behavior_cloning_train.py
 python src/models/trajectory_transformer_train.py
 ```
 
-- Usa los mismos splits persistidos
-- Incluye early stopping configurable en panel `CONFIG`
-- Guarda `models/modelo_trajectory_transformer.pth`
-- Reporta métricas test para TT y Popularity
+- Usa `tt_dataset_{train,val,test}.pt` y `tt_discretizer.pt`
+- Entrena TT token-level autoregresivo sobre trayectoria discretizada
+- Early stopping por `val_loss` (señal suave)
+- Selección de checkpoint final por métrica de acción en `val` (configurable en `CONFIG`)
+- Guarda `models/modelo_trajectory_transformer_tokens.pth`
+- Puede evaluar `TT-planner` con beam search para ranking de acción inmediata (`HR@K`, `NDCG@K`, `MRR`)
 
 ### 6) Entrenar Decision Transformer
 
@@ -113,7 +130,7 @@ python src/models/decision_transformer_train.py
 
 - Usa los mismos splits persistidos, `rtgs` y `timesteps`
 - Implementa la secuencia paper-style `(R_t, s_t, a_t)` con embeddings de timestep
-- Incluye early stopping configurable en panel `CONFIG`
+- Early stopping por `val_loss` y selección de checkpoint por métrica de acción en `val` (configurable)
 - Guarda `models/modelo_decision_transformer.pth`
 - Puede testear en modo `teacher_forced`, `manual_target_return` o ambos desde `CONFIG["test_eval_mode"]`
 - En `manual_target_return`, el valor inicial se fija con `CONFIG["manual_test_target_return"]`
@@ -128,11 +145,13 @@ python src/models/grid_search_tt_dt.py
 
 Características:
 - Selección de modelo(s): `tt`, `dt` o ambos
+- Espacios de búsqueda separados para `dt` y `tt` (`search_space_dt`, `search_space_tt`)
 - Espacio numérico: `min`, `max`, `steps`, `dtype`
 - Espacio categórico: `values`
 - Progreso impreso por trial (`% modelo` y `% total`)
 - Filtrado automático de combinaciones inválidas (por ejemplo `d_model % num_heads != 0`)
-- Early stopping por trial
+- Early stopping por trial (por `val_loss`)
+- Selección de checkpoint por métrica de acción en `val` (configurable por modelo)
 
 Salidas:
 - `data/processed/grid_search/grid_search_results_<timestamp>.csv`
@@ -152,6 +171,11 @@ Nota para `Decision Transformer`:
 - La inferencia paper-style no usa el `rtg` futuro real: requiere fijar un `target return` inicial y actualizarlo online con la recompensa observada.
 - El modo `manual_target_return` sigue evaluando sobre trayectorias logueadas: cambia la condición de retorno, pero no hace rollout cerrado de política.
 - Si `CONFIG["manual_test_target_return"] = None`, el script usa como valor inicial una sugerencia basada en el cuantil `CONFIG["target_return_hint_quantile"]` calculado sobre train.
+
+Nota para `Trajectory Transformer`:
+- El entrenamiento es token-level de trayectoria completa (paper-near), no clasificación directa de acción.
+- La evaluación `TT-planner` rankea acciones inmediatas inducidas por planning con beam search.
+- La selección de checkpoint puede usar métrica planner en `val`, manteniendo `early stopping` por `val_loss`.
 
 ## Configuración
 
