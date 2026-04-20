@@ -1,12 +1,13 @@
+import json
 import os
 import random
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, Dataset
 
 # =========================
 # PANEL DE CONTROL
@@ -33,6 +34,9 @@ CONFIG = {
     "target_return_hint_quantile": 0.9,
     "test_eval_mode": "both",  # "teacher_forced", "manual_target_return", "both"
     "manual_test_target_return": 3,  # None => usa target_return_hint_quantile sobre train
+    "eval_max_steps_per_traj": None,  # int or None; None => evalua todos los pasos
+    # None => usa data/processed/splits_seller_groups.json relativo al repo
+    "splits_json_path": None,
 }
 
 
@@ -44,43 +48,219 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _resolve_paths() -> Tuple[str, str, str, str]:
+def _resolve_paths() -> Tuple[str, str, str]:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
     processed_dir = os.path.join(project_root, "data", "processed")
-    train_path = os.path.join(processed_dir, "tensor_dataset_train.pt")
-    val_path = os.path.join(processed_dir, "tensor_dataset_val.pt")
-    test_path = os.path.join(processed_dir, "tensor_dataset_test.pt")
     model_path = os.path.join(project_root, "models", "modelo_decision_transformer.pth")
-    return train_path, val_path, test_path, model_path
+    splits_json_path = str(CONFIG["splits_json_path"] or os.path.join(processed_dir, "splits_seller_groups.json"))
+    return processed_dir, splits_json_path, model_path
 
 
-def _load_split_tensor(path: str) -> Dict[str, torch.Tensor]:
+def _resolve_split_names(splits_json_path: str) -> Tuple[str, str, List[str]]:
+    if not os.path.exists(splits_json_path):
+        raise FileNotFoundError(
+            f"No existe el split persistido: {splits_json_path}. "
+            "Primero genera el split que quieras usar."
+        )
+    with open(splits_json_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    indices = payload.get("indices", {})
+    required = ("train", "val")
+    missing = [name for name in required if name not in indices]
+    if missing:
+        raise KeyError(f"Faltan splits requeridos en {splits_json_path}: {missing}")
+    test_split_names = [str(name) for name in indices.keys() if str(name).startswith("test")]
+    if not test_split_names:
+        raise KeyError(f"No se encontraron splits de test en {splits_json_path}.")
+    return "train", "val", test_split_names
+
+
+def _load_split_tensor(path: str) -> Dict:
     if not os.path.exists(path):
         raise FileNotFoundError(
-            f"No existe el split tensorizado: {path}. "
-            "Primero ejecuta src/data/generate_temporal_splits.py para regenerar train/val/test."
+            f"No existe el split DT: {path}. "
+            "Primero ejecuta src/data/build_dt_dataset.py."
         )
     data = torch.load(path)
-    required = ("rtgs", "timesteps")
+    required = (
+        "states_list",
+        "actions_list",
+        "rewards_list",
+        "rtgs_list",
+        "timesteps_list",
+        "lengths",
+        "state_dim",
+        "act_dim",
+        "max_timestep",
+    )
     missing = [key for key in required if key not in data]
     if missing:
         raise KeyError(
             f"El archivo {path} no contiene {missing}. "
-            "Regenera el dataset tensorizado y luego los splits temporales."
+            "Regenera el dataset DT con src/data/build_dt_dataset.py."
         )
     return data
 
 
-def _build_loader(split_data: Dict[str, torch.Tensor], batch_size: int, shuffle: bool) -> DataLoader:
-    # DT necesita las cuatro modalidades persistidas por timestep.
-    states = split_data["states"].float()
-    actions = split_data["actions"].long()
-    rtgs = split_data["rtgs"].float()
-    timesteps = split_data["timesteps"].long()
-    masks = split_data["attention_mask"].float()
-    dataset = TensorDataset(states, actions, rtgs, timesteps, masks)
-    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
+class DecisionTransformerWindowDataset(Dataset):
+    def __init__(self, split_data: Dict, context_len: int, window_stride: int = 1) -> None:
+        super().__init__()
+        self.states_list: List[torch.Tensor] = split_data["states_list"]
+        self.actions_list: List[torch.Tensor] = split_data["actions_list"]
+        self.rtgs_list: List[torch.Tensor] = split_data["rtgs_list"]
+        self.timesteps_list: List[torch.Tensor] = split_data["timesteps_list"]
+        self.lengths = split_data["lengths"]
+        self.context_len = int(context_len)
+        self.window_stride = int(max(1, window_stride))
+        self.state_dim = int(split_data["state_dim"])
+        self.index_map: List[Tuple[int, int]] = self._build_index_map()
+
+        if not self.index_map:
+            raise ValueError("No hay subsecuencias validas para entrenar DT.")
+
+    def _build_index_map(self) -> List[Tuple[int, int]]:
+        index_map: List[Tuple[int, int]] = []
+        for traj_idx, length_tensor in enumerate(self.lengths):
+            length = int(length_tensor.item())
+            if length <= 0:
+                continue
+            if length <= self.context_len:
+                index_map.append((traj_idx, 0))
+                continue
+
+            last_start = int(length - self.context_len)
+            starts = list(range(0, last_start + 1, self.window_stride))
+            if starts[-1] != last_start:
+                starts.append(last_start)
+            for start in starts:
+                index_map.append((traj_idx, int(start)))
+        return index_map
+
+    def __len__(self) -> int:
+        return len(self.index_map)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        traj_idx, start = self.index_map[idx]
+        states = self.states_list[traj_idx].float()
+        actions = self.actions_list[traj_idx].long()
+        rtgs = self.rtgs_list[traj_idx].float()
+        timesteps = self.timesteps_list[traj_idx].long()
+
+        end = min(start + self.context_len, int(states.size(0)))
+        valid_len = max(0, end - start)
+
+        states_out = torch.zeros((self.context_len, self.state_dim), dtype=torch.float32)
+        actions_out = torch.full((self.context_len, 1), 0, dtype=torch.long)
+        rtgs_out = torch.zeros((self.context_len, 1), dtype=torch.float32)
+        timesteps_out = torch.zeros((self.context_len,), dtype=torch.long)
+        mask_out = torch.zeros((self.context_len, 1), dtype=torch.float32)
+
+        if valid_len > 0:
+            states_out[:valid_len] = states[start:end]
+            actions_out[:valid_len, 0] = actions[start:end]
+            rtgs_out[:valid_len, 0] = rtgs[start:end]
+            timesteps_out[:valid_len] = timesteps[start:end]
+            mask_out[:valid_len, 0] = 1.0
+
+        return states_out, actions_out, rtgs_out, timesteps_out, mask_out
+
+
+class DecisionTransformerStepDataset(Dataset):
+    def __init__(
+        self,
+        split_data: Dict,
+        context_len: int,
+        pad_action_id: int,
+        max_steps_per_traj: Optional[int] = None,
+        returns_mode: str = "observed",
+        initial_target_return: Optional[float] = None,
+    ) -> None:
+        super().__init__()
+        self.states_list: List[torch.Tensor] = split_data["states_list"]
+        self.actions_list: List[torch.Tensor] = split_data["actions_list"]
+        self.rewards_list: List[torch.Tensor] = split_data["rewards_list"]
+        self.rtgs_list: List[torch.Tensor] = split_data["rtgs_list"]
+        self.timesteps_list: List[torch.Tensor] = split_data["timesteps_list"]
+        self.lengths = split_data["lengths"]
+        self.context_len = int(context_len)
+        self.pad_action_id = int(pad_action_id)
+        self.max_steps_per_traj = None if max_steps_per_traj is None else int(max_steps_per_traj)
+        self.returns_mode = str(returns_mode).strip().lower()
+        self.initial_target_return = None if initial_target_return is None else float(initial_target_return)
+        self.state_dim = int(split_data["state_dim"])
+
+        if self.returns_mode not in {"observed", "manual_target_return"}:
+            raise ValueError(f"returns_mode no soportado: {returns_mode}")
+        if self.returns_mode == "manual_target_return" and self.initial_target_return is None:
+            raise ValueError("initial_target_return es requerido para returns_mode='manual_target_return'.")
+
+        self.eval_rtgs_list = self._build_eval_rtgs_list()
+        self.index_map: List[Tuple[int, int]] = self._build_index_map()
+
+    def _build_eval_rtgs_list(self) -> List[torch.Tensor]:
+        if self.returns_mode == "observed":
+            return [rtg.float() for rtg in self.rtgs_list]
+
+        eval_rtgs_list: List[torch.Tensor] = []
+        for rewards in self.rewards_list:
+            rewards = rewards.float()
+            running_return = float(self.initial_target_return)
+            history = torch.empty_like(rewards, dtype=torch.float32)
+            for step in range(int(rewards.numel())):
+                history[step] = running_return
+                running_return -= float(rewards[step].item())
+            eval_rtgs_list.append(history)
+        return eval_rtgs_list
+
+    def _build_index_map(self) -> List[Tuple[int, int]]:
+        index_map: List[Tuple[int, int]] = []
+        for traj_idx, length_tensor in enumerate(self.lengths):
+            length = int(length_tensor.item())
+            if length <= 0:
+                continue
+            step_limit = length if self.max_steps_per_traj is None else min(length, self.max_steps_per_traj)
+            for step in range(step_limit):
+                index_map.append((traj_idx, int(step)))
+        return index_map
+
+    def __len__(self) -> int:
+        return len(self.index_map)
+
+    def __getitem__(
+        self, idx: int
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        traj_idx, step = self.index_map[idx]
+        states = self.states_list[traj_idx].float()
+        actions = self.actions_list[traj_idx].long()
+        rtgs = self.eval_rtgs_list[traj_idx].float()
+        timesteps = self.timesteps_list[traj_idx].long()
+
+        start = max(0, step - self.context_len + 1)
+        end = step + 1
+        valid_len = int(end - start)
+
+        states_out = torch.zeros((self.context_len, self.state_dim), dtype=torch.float32)
+        actions_out = torch.full((self.context_len, 1), self.pad_action_id, dtype=torch.long)
+        rtgs_out = torch.zeros((self.context_len, 1), dtype=torch.float32)
+        timesteps_out = torch.zeros((self.context_len,), dtype=torch.long)
+        mask_out = torch.zeros((self.context_len, 1), dtype=torch.float32)
+
+        states_slice = states[start:end]
+        actions_slice = actions[start:end].clone()
+        rtgs_slice = rtgs[start:end]
+        timesteps_slice = timesteps[start:end]
+
+        if valid_len > 0:
+            actions_slice[-1] = self.pad_action_id
+            states_out[:valid_len] = states_slice
+            actions_out[:valid_len, 0] = actions_slice
+            rtgs_out[:valid_len, 0] = rtgs_slice
+            timesteps_out[:valid_len] = timesteps_slice
+            mask_out[:valid_len, 0] = 1.0
+
+        target = torch.tensor(int(actions[step].item()), dtype=torch.long)
+        return states_out, actions_out, rtgs_out, timesteps_out, mask_out, target
 
 
 class DecisionTransformer(nn.Module):
@@ -339,7 +519,38 @@ def train_one_epoch(
 
 @torch.no_grad()
 def collect_eval_logits(
-    model: nn.Module,
+    model: DecisionTransformer,
+    split_data: Dict,
+    device: torch.device,
+    context_len: int,
+    batch_size: int,
+    max_steps_per_traj: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    loader = DataLoader(
+        DecisionTransformerStepDataset(
+            split_data=split_data,
+            context_len=context_len,
+            pad_action_id=model.pad_action_id,
+            max_steps_per_traj=max_steps_per_traj,
+            returns_mode="observed",
+        ),
+        batch_size=batch_size,
+        shuffle=False,
+    )
+    return _collect_eval_logits_from_loader(model=model, loader=loader, device=device)
+
+
+def _extract_last_valid_logits(logits: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
+    if masks.dim() == 3:
+        masks = masks.squeeze(-1)
+    valid_lengths = masks.sum(dim=1).long()
+    row_idx = torch.arange(logits.size(0), device=logits.device)
+    return logits[row_idx, valid_lengths - 1]
+
+
+@torch.no_grad()
+def _collect_eval_logits_from_loader(
+    model: DecisionTransformer,
     loader: DataLoader,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -348,83 +559,43 @@ def collect_eval_logits(
     all_targets: List[torch.Tensor] = []
 
     for batch in loader:
-        states, actions, rtgs, timesteps, masks = _prepare_batch(batch, device)
+        states, actions, rtgs, timesteps, masks = _prepare_batch(batch[:5], device)
+        targets = batch[5].long()
         logits = model(states, actions, rtgs, timesteps, masks)
-        logits_valid, targets_valid = _flatten_valid_positions(logits, actions, masks)
-        if targets_valid.numel() == 0:
+        logits_last = _extract_last_valid_logits(logits, masks)
+        if logits_last.numel() == 0:
             continue
 
-        all_logits.append(logits_valid.cpu())
-        all_targets.append(targets_valid.cpu())
+        all_logits.append(logits_last.cpu())
+        all_targets.append(targets.cpu())
 
     if not all_logits:
         return torch.empty(0, 0), torch.empty(0, dtype=torch.long)
     return torch.cat(all_logits, dim=0), torch.cat(all_targets, dim=0)
-
-
-def _rewards_from_rtg(rtgs: torch.Tensor) -> torch.Tensor:
-    # Con gamma=1, r_t = RTG_t - RTG_{t+1}.
-    rewards = torch.zeros_like(rtgs)
-    if rtgs.numel() == 0:
-        return rewards
-    if rtgs.numel() > 1:
-        rewards[:-1] = rtgs[:-1] - rtgs[1:]
-    rewards[-1] = rtgs[-1]
-    return rewards
-
 
 @torch.no_grad()
 def collect_eval_logits_manual_target_return(
     model: DecisionTransformer,
-    loader: DataLoader,
+    split_data: Dict,
     device: torch.device,
+    context_len: int,
+    batch_size: int,
     initial_target_return: float,
+    max_steps_per_traj: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    model.eval()
-    all_logits: List[torch.Tensor] = []
-    all_targets: List[torch.Tensor] = []
-
-    for batch in loader:
-        states, actions, rtgs, timesteps, masks = _prepare_batch(batch, device)
-        valid_masks = masks.squeeze(-1) if masks.dim() == 3 else masks
-
-        for i in range(states.size(0)):
-            valid_len = int((valid_masks[i] > 0).sum().item())
-            if valid_len == 0:
-                continue
-
-            seq_states = states[i, :valid_len]
-            seq_actions = actions[i, :valid_len]
-            seq_timesteps = timesteps[i, :valid_len]
-            seq_rtgs = rtgs[i, :valid_len].squeeze(-1)
-            # Seguimos en evaluación offline: el historial es logueado y solo cambia
-            # la condición de retorno, no el entorno ni los estados siguientes.
-            seq_rewards = _rewards_from_rtg(seq_rtgs)
-
-            running_return = torch.tensor(float(initial_target_return), dtype=torch.float32, device=device)
-            target_return_history = torch.empty(valid_len, dtype=torch.float32, device=device)
-
-            for t in range(valid_len):
-                target_return_history[t] = running_return
-                action_context = seq_actions[: t + 1].clone()
-                action_context[-1] = model.pad_action_id
-
-                logits_t = model.get_action(
-                    states=seq_states[: t + 1],
-                    actions=action_context,
-                    returns_to_go=target_return_history[: t + 1],
-                    timesteps=seq_timesteps[: t + 1],
-                )
-                if not torch.isfinite(logits_t).all():
-                    continue
-
-                all_logits.append(logits_t.cpu().unsqueeze(0))
-                all_targets.append(seq_actions[t].cpu().view(1))
-                running_return = running_return - seq_rewards[t]
-
-    if not all_logits:
-        return torch.empty(0, 0), torch.empty(0, dtype=torch.long)
-    return torch.cat(all_logits, dim=0), torch.cat(all_targets, dim=0)
+    loader = DataLoader(
+        DecisionTransformerStepDataset(
+            split_data=split_data,
+            context_len=context_len,
+            pad_action_id=model.pad_action_id,
+            max_steps_per_traj=max_steps_per_traj,
+            returns_mode="manual_target_return",
+            initial_target_return=initial_target_return,
+        ),
+        batch_size=batch_size,
+        shuffle=False,
+    )
+    return _collect_eval_logits_from_loader(model=model, loader=loader, device=device)
 
 
 def _dcg_gain(rank: int) -> float:
@@ -462,15 +633,13 @@ def topk_metrics_from_logits(
     return out
 
 
-def popularity_ranking_from_train(loader: DataLoader, num_actions: int) -> torch.Tensor:
+def popularity_ranking_from_train(split_data: Dict, num_actions: int) -> torch.Tensor:
     counts = torch.zeros(num_actions, dtype=torch.long)
-    for _, actions, _, _, masks in loader:
-        actions = actions.squeeze(-1)
-        valid = masks.view(-1) > 0
-        y = actions.view(-1)[valid]
-        if y.numel() == 0:
+    for actions in split_data["actions_list"]:
+        actions = actions.long()
+        if actions.numel() == 0:
             continue
-        counts += torch.bincount(y, minlength=num_actions)
+        counts += torch.bincount(actions, minlength=num_actions)
     return torch.argsort(counts, descending=True)
 
 
@@ -527,36 +696,30 @@ def checkpoint_selection_score(
     )
 
 
-def suggest_target_return(split_data: Dict[str, torch.Tensor], quantile: float) -> float:
+def suggest_target_return(split_data: Dict, quantile: float) -> float:
     # Toma RTG inicial por trayectoria para sugerir una escala razonable de conditioning.
-    rtgs = split_data["rtgs"].float().squeeze(-1)
-    masks = split_data["attention_mask"].float().squeeze(-1)
-
     initial_returns: List[float] = []
-    for seq_rtgs, seq_mask in zip(rtgs, masks):
-        valid_positions = torch.nonzero(seq_mask > 0, as_tuple=False).view(-1)
-        if valid_positions.numel() == 0:
+    for seq_rtgs in split_data["rtgs_list"]:
+        seq_rtgs = seq_rtgs.float()
+        if seq_rtgs.numel() == 0:
             continue
-        initial_returns.append(float(seq_rtgs[int(valid_positions[0])].item()))
+        initial_returns.append(float(seq_rtgs[0].item()))
 
     if not initial_returns:
         return 0.0
     return float(np.quantile(np.array(initial_returns, dtype=np.float32), quantile))
 
 
-def summarize_observed_rtgs(split_data: Dict[str, torch.Tensor]) -> Dict[str, float]:
+def summarize_observed_rtgs(split_data: Dict) -> Dict[str, float]:
     # Resume la escala real de RTG del split para contextualizar el modo teacher-forced.
-    rtgs = split_data["rtgs"].float().squeeze(-1)
-    masks = split_data["attention_mask"].float().squeeze(-1)
-
     initial_returns: List[float] = []
     all_valid_rtgs: List[float] = []
-    for seq_rtgs, seq_mask in zip(rtgs, masks):
-        valid_positions = torch.nonzero(seq_mask > 0, as_tuple=False).view(-1)
-        if valid_positions.numel() == 0:
+    for seq_rtgs in split_data["rtgs_list"]:
+        seq_rtgs = seq_rtgs.float()
+        if seq_rtgs.numel() == 0:
             continue
-        initial_returns.append(float(seq_rtgs[int(valid_positions[0])].item()))
-        all_valid_rtgs.extend(seq_rtgs[valid_positions].cpu().tolist())
+        initial_returns.append(float(seq_rtgs[0].item()))
+        all_valid_rtgs.extend(seq_rtgs.cpu().tolist())
 
     if not initial_returns or not all_valid_rtgs:
         return {
@@ -578,7 +741,7 @@ def summarize_observed_rtgs(split_data: Dict[str, torch.Tensor]) -> Dict[str, fl
     }
 
 
-def resolve_manual_target_return(train_data: Dict[str, torch.Tensor]) -> float:
+def resolve_manual_target_return(train_data: Dict) -> float:
     # Permite fijar manualmente el RTG o derivarlo desde train cuando no se explicita.
     configured = CONFIG.get("manual_test_target_return")
     if configured is not None:
@@ -593,27 +756,36 @@ def main() -> None:
     set_seed(int(CONFIG["seed"]))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    train_path, val_path, test_path, model_path = _resolve_paths()
-    print(f"📂 Cargando splits persistidos:\n- {train_path}\n- {val_path}\n- {test_path}")
+    processed_dir, splits_json_path, model_path = _resolve_paths()
+    train_split_name, val_split_name, test_split_names = _resolve_split_names(splits_json_path)
+    train_path = os.path.join(processed_dir, f"dt_dataset_{train_split_name}.pt")
+    val_path = os.path.join(processed_dir, f"dt_dataset_{val_split_name}.pt")
+    print(f"📂 Cargando splits persistidos:\n- {train_path}\n- {val_path}")
+    print(f"📂 Split maestro: {splits_json_path}")
+    print("📂 Tests detectados:")
+    for split_name in test_split_names:
+        print(f"- {os.path.join(processed_dir, f'dt_dataset_{split_name}.pt')}")
 
     train_data = _load_split_tensor(train_path)
     val_data = _load_split_tensor(val_path)
-    test_data = _load_split_tensor(test_path)
+    test_splits = {
+        split_name: _load_split_tensor(os.path.join(processed_dir, f"dt_dataset_{split_name}.pt"))
+        for split_name in test_split_names
+    }
 
     state_dim = int(train_data["state_dim"])
     act_dim = int(train_data["act_dim"])
-    seq_len = int(train_data["states"].shape[1])
     max_timestep = max(
-        int(train_data.get("max_timestep", train_data["timesteps"].max().item())),
-        int(val_data.get("max_timestep", val_data["timesteps"].max().item())),
-        int(test_data.get("max_timestep", test_data["timesteps"].max().item())),
+        int(train_data["max_timestep"]),
+        int(val_data["max_timestep"]),
+        max(int(data["max_timestep"]) for data in test_splits.values()),
     )
+    context_len = int(CONFIG["max_context_len"])
     print(
         "Dimensiones -> "
-        f"state_dim={state_dim}, act_dim={act_dim}, context_len={seq_len}, max_timestep={max_timestep}"
+        f"state_dim={state_dim}, act_dim={act_dim}, context_len={context_len}, max_timestep={max_timestep}"
     )
 
-    max_context = max(int(CONFIG["max_context_len"]), seq_len)
     model = DecisionTransformer(
         state_dim=state_dim,
         act_dim=act_dim,
@@ -621,7 +793,7 @@ def main() -> None:
         num_layers=int(CONFIG["num_layers"]),
         num_heads=int(CONFIG["num_heads"]),
         dropout=float(CONFIG["dropout"]),
-        max_context_len=max_context,
+        max_context_len=context_len,
         max_timestep=max_timestep,
     ).to(device)
 
@@ -630,9 +802,16 @@ def main() -> None:
     ckpt_k = int(CONFIG["checkpoint_selection_k"])
     val_metric_ks = sorted(set(topk + [ckpt_k]))
     checkpoint_metric_name = str(CONFIG["checkpoint_selection_metric"]).strip().lower()
-    train_loader = _build_loader(train_data, batch_size=batch_size, shuffle=True)
-    val_loader = _build_loader(val_data, batch_size=batch_size, shuffle=False)
-    test_loader = _build_loader(test_data, batch_size=batch_size, shuffle=False)
+    eval_max_steps_per_traj = CONFIG["eval_max_steps_per_traj"]
+    print(
+        "Evaluacion DT -> "
+        f"max_steps_per_traj={'all' if eval_max_steps_per_traj is None else int(eval_max_steps_per_traj)}"
+    )
+    train_dataset = DecisionTransformerWindowDataset(
+        split_data=train_data,
+        context_len=context_len,
+    )
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
 
     optimizer = optim.AdamW(
         model.parameters(),
@@ -662,7 +841,14 @@ def main() -> None:
             device,
             grad_clip_norm=float(CONFIG["grad_clip_norm"]),
         )
-        val_logits, val_targets = collect_eval_logits(model, val_loader, device)
+        val_logits, val_targets = collect_eval_logits(
+            model=model,
+            split_data=val_data,
+            device=device,
+            context_len=context_len,
+            batch_size=batch_size,
+            max_steps_per_traj=eval_max_steps_per_traj,
+        )
         if val_targets.numel() == 0:
             val_loss = float("inf")
             val_metrics = {f"HR@{k}": 0.0 for k in val_metric_ks}
@@ -727,10 +913,9 @@ def main() -> None:
     torch.save(model.state_dict(), model_path)
     print(f"💾 Modelo guardado en: {model_path}")
 
-    popularity_rank = popularity_ranking_from_train(train_loader, num_actions=act_dim)
+    popularity_rank = popularity_ranking_from_train(train_data, num_actions=act_dim)
     target_hint = suggest_target_return(train_data, quantile=float(CONFIG["target_return_hint_quantile"]))
     manual_target_return = resolve_manual_target_return(train_data)
-    observed_test_rtg_summary = summarize_observed_rtgs(test_data)
     test_eval_mode = str(CONFIG["test_eval_mode"]).strip().lower()
     valid_modes = {"teacher_forced", "manual_target_return", "both"}
     if test_eval_mode not in valid_modes:
@@ -740,37 +925,50 @@ def main() -> None:
         )
 
     print("\n=== Evaluacion Test ===")
-    if test_eval_mode in {"teacher_forced", "both"}:
-        test_logits, test_targets = collect_eval_logits(model, test_loader, device)
-        dt_metrics = topk_metrics_from_logits(test_logits, test_targets, topk)
-        pop_metrics = topk_metrics_from_fixed_ranking(popularity_rank, test_targets, topk)
-        print("Modo teacher-forced: usa el rtg observado del dataset.")
-        print(
-            "RTG real observado en test -> "
-            f"inicial_mean={observed_test_rtg_summary['initial_mean']:.4f} | "
-            f"inicial_median={observed_test_rtg_summary['initial_median']:.4f} | "
-            f"inicial_p90={observed_test_rtg_summary['initial_p90']:.4f} | "
-            f"por_paso_mean={observed_test_rtg_summary['step_mean']:.4f} | "
-            f"por_paso_median={observed_test_rtg_summary['step_median']:.4f}"
-        )
-        print(format_metrics("DecisionTransformer TF", dt_metrics, topk))
-        print(format_metrics("Popularity TF", pop_metrics, topk))
+    for split_name, test_data in test_splits.items():
+        observed_test_rtg_summary = summarize_observed_rtgs(test_data)
+        print(f"\n--- Split {split_name} ---")
+        if test_eval_mode in {"teacher_forced", "both"}:
+            test_logits, test_targets = collect_eval_logits(
+                model=model,
+                split_data=test_data,
+                device=device,
+                context_len=context_len,
+                batch_size=batch_size,
+                max_steps_per_traj=eval_max_steps_per_traj,
+            )
+            dt_metrics = topk_metrics_from_logits(test_logits, test_targets, topk)
+            pop_metrics = topk_metrics_from_fixed_ranking(popularity_rank, test_targets, topk)
+            print("Modo teacher-forced: usa el rtg observado del dataset.")
+            print(
+                "RTG real observado en test -> "
+                f"inicial_mean={observed_test_rtg_summary['initial_mean']:.4f} | "
+                f"inicial_median={observed_test_rtg_summary['initial_median']:.4f} | "
+                f"inicial_p90={observed_test_rtg_summary['initial_p90']:.4f} | "
+                f"por_paso_mean={observed_test_rtg_summary['step_mean']:.4f} | "
+                f"por_paso_median={observed_test_rtg_summary['step_median']:.4f}"
+            )
+            print(format_metrics(f"DecisionTransformer TF [{split_name}]", dt_metrics, topk))
+            print(format_metrics(f"Popularity TF [{split_name}]", pop_metrics, topk))
 
-    if test_eval_mode in {"manual_target_return", "both"}:
-        manual_logits, manual_targets = collect_eval_logits_manual_target_return(
-            model,
-            test_loader,
-            device,
-            initial_target_return=manual_target_return,
-        )
-        dt_manual_metrics = topk_metrics_from_logits(manual_logits, manual_targets, topk)
-        pop_manual_metrics = topk_metrics_from_fixed_ranking(popularity_rank, manual_targets, topk)
-        print(
-            "Modo manual_target_return: usa un target return inicial configurable "
-            f"de {manual_target_return:.4f}"
-        )
-        print(format_metrics("DecisionTransformer ManualRTG", dt_manual_metrics, topk))
-        print(format_metrics("Popularity ManualRTG", pop_manual_metrics, topk))
+        if test_eval_mode in {"manual_target_return", "both"}:
+            manual_logits, manual_targets = collect_eval_logits_manual_target_return(
+                model=model,
+                split_data=test_data,
+                device=device,
+                context_len=context_len,
+                batch_size=batch_size,
+                initial_target_return=manual_target_return,
+                max_steps_per_traj=eval_max_steps_per_traj,
+            )
+            dt_manual_metrics = topk_metrics_from_logits(manual_logits, manual_targets, topk)
+            pop_manual_metrics = topk_metrics_from_fixed_ranking(popularity_rank, manual_targets, topk)
+            print(
+                "Modo manual_target_return: usa un target return inicial configurable "
+                f"de {manual_target_return:.4f}"
+            )
+            print(format_metrics(f"DecisionTransformer ManualRTG [{split_name}]", dt_manual_metrics, topk))
+            print(format_metrics(f"Popularity ManualRTG [{split_name}]", pop_manual_metrics, topk))
 
     print(
         "Sugerencia de target return inicial para inferencia paper-style: "

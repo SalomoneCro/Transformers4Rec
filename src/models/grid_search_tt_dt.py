@@ -11,10 +11,11 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader
 
 from decision_transformer_train import (
     DecisionTransformer,
+    DecisionTransformerWindowDataset,
     collect_eval_logits as dt_collect_eval_logits,
     topk_metrics_from_logits as dt_topk_metrics_from_logits,
     train_one_epoch as dt_train_one_epoch,
@@ -37,7 +38,7 @@ CONFIG = {
     "models_to_run": ["tt", "dt"],
     "seed": 42,
     "device": "auto",  # "auto", "cpu", "cuda"
-    "save_dir": "/Users/pedro/Desktop/Transformers4Rec/data/processed/grid_search",
+    "save_dir": None,  # None => usa data/processed/grid_search relativo al repo
     "max_trials_per_model": None,  # None = todos los combos
     "training": {
         "epochs": 20,
@@ -66,6 +67,7 @@ CONFIG = {
     "tt_test_planner_max_steps_per_traj": 20,
     "tt_topk": [5, 10],
     "dt_topk": [5, 10],
+    "dt_eval_max_steps_per_traj": None,  # int o None
     # Espacios de busqueda separados por modelo
     "search_space_dt": {
         "lr": {"type": "numeric", "min": 1e-4, "max": 1e-3, "steps": 3, "dtype": "float"},
@@ -111,14 +113,16 @@ def _resolve_paths() -> Dict[str, str]:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
     processed_dir = os.path.join(project_root, "data", "processed")
+    save_dir = str(CONFIG["save_dir"] or os.path.join(processed_dir, "grid_search"))
     return {
-        "dt_train": os.path.join(processed_dir, "tensor_dataset_train.pt"),
-        "dt_val": os.path.join(processed_dir, "tensor_dataset_val.pt"),
-        "dt_test": os.path.join(processed_dir, "tensor_dataset_test.pt"),
+        "dt_train": os.path.join(processed_dir, "dt_dataset_train.pt"),
+        "dt_val": os.path.join(processed_dir, "dt_dataset_val.pt"),
+        "dt_test": os.path.join(processed_dir, "dt_dataset_test.pt"),
         "tt_train": os.path.join(processed_dir, "tt_dataset_train.pt"),
         "tt_val": os.path.join(processed_dir, "tt_dataset_val.pt"),
         "tt_test": os.path.join(processed_dir, "tt_dataset_test.pt"),
         "tt_discretizer": os.path.join(processed_dir, "tt_discretizer.pt"),
+        "save_dir": save_dir,
     }
 
 
@@ -205,16 +209,6 @@ def dt_checkpoint_score(metric_name: str, val_loss: float, val_metrics: Dict[str
     raise ValueError(f"checkpoint_selection_metric_dt no valido: {metric_name}")
 
 
-def _build_dt_loader(split_data: Dict, batch_size: int, shuffle: bool) -> DataLoader:
-    states = split_data["states"].float()
-    actions = split_data["actions"].long()
-    rtgs = split_data["rtgs"].float()
-    timesteps = split_data["timesteps"].long()
-    masks = split_data["attention_mask"].float()
-    dataset = TensorDataset(states, actions, rtgs, timesteps, masks)
-    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
-
-
 def run_trial_dt(
     hp: Dict,
     train_data: Dict,
@@ -229,19 +223,22 @@ def run_trial_dt(
     val_metric_ks = sorted(set(topk + [ckpt_k]))
     checkpoint_metric_name = str(CONFIG["checkpoint_selection_metric_dt"]).strip().lower()
 
-    train_loader = _build_dt_loader(train_data, batch_size=batch_size, shuffle=True)
-    val_loader = _build_dt_loader(val_data, batch_size=batch_size, shuffle=False)
-    test_loader = _build_dt_loader(test_data, batch_size=batch_size, shuffle=False)
-
     state_dim = int(train_data["state_dim"])
     act_dim = int(train_data["act_dim"])
-    seq_len = int(train_data["states"].shape[1])
+    context_len = int(hp["max_context_len"])
     max_timestep = max(
-        int(train_data.get("max_timestep", train_data["timesteps"].max().item())),
-        int(val_data.get("max_timestep", val_data["timesteps"].max().item())),
-        int(test_data.get("max_timestep", test_data["timesteps"].max().item())),
+        int(train_data["max_timestep"]),
+        int(val_data["max_timestep"]),
+        int(test_data["max_timestep"]),
     )
-    max_context = max(int(hp["max_context_len"]), seq_len)
+    train_loader = DataLoader(
+        DecisionTransformerWindowDataset(
+            split_data=train_data,
+            context_len=context_len,
+        ),
+        batch_size=batch_size,
+        shuffle=True,
+    )
     model = DecisionTransformer(
         state_dim=state_dim,
         act_dim=act_dim,
@@ -249,7 +246,7 @@ def run_trial_dt(
         num_layers=int(hp["num_layers"]),
         num_heads=int(hp["num_heads"]),
         dropout=float(hp["dropout"]),
-        max_context_len=max_context,
+        max_context_len=context_len,
         max_timestep=max_timestep,
     ).to(device)
 
@@ -290,7 +287,14 @@ def run_trial_dt(
         train_loss_last = float(train_loss)
         train_acc_last = float(train_acc)
 
-        val_logits, val_targets = dt_collect_eval_logits(model, val_loader, device)
+        val_logits, val_targets = dt_collect_eval_logits(
+            model=model,
+            split_data=val_data,
+            device=device,
+            context_len=context_len,
+            batch_size=batch_size,
+            max_steps_per_traj=CONFIG["dt_eval_max_steps_per_traj"],
+        )
         if val_targets.numel() == 0 or (val_logits.numel() > 0 and not torch.isfinite(val_logits).all()):
             val_loss = float("inf")
             val_metrics = {f"HR@{k}": 0.0 for k in val_metric_ks}
@@ -322,7 +326,14 @@ def run_trial_dt(
     elif best_val_loss_state is not None:
         model.load_state_dict(best_val_loss_state)
 
-    test_logits, test_targets = dt_collect_eval_logits(model, test_loader, device)
+    test_logits, test_targets = dt_collect_eval_logits(
+        model=model,
+        split_data=test_data,
+        device=device,
+        context_len=context_len,
+        batch_size=batch_size,
+        max_steps_per_traj=CONFIG["dt_eval_max_steps_per_traj"],
+    )
     test_metrics = dt_topk_metrics_from_logits(test_logits, test_targets, topk)
     elapsed = time.time() - t0
 
@@ -628,9 +639,9 @@ def run_model_grid(
     training_cfg: Dict,
 ) -> List[Dict]:
     if model_name == "dt":
-        train_data = _load_tensor(paths["dt_train"], "Ejecuta src/data/generate_temporal_splits.py.")
-        val_data = _load_tensor(paths["dt_val"], "Ejecuta src/data/generate_temporal_splits.py.")
-        test_data = _load_tensor(paths["dt_test"], "Ejecuta src/data/generate_temporal_splits.py.")
+        train_data = _load_tensor(paths["dt_train"], "Ejecuta src/data/build_dt_dataset.py.")
+        val_data = _load_tensor(paths["dt_val"], "Ejecuta src/data/build_dt_dataset.py.")
+        test_data = _load_tensor(paths["dt_test"], "Ejecuta src/data/build_dt_dataset.py.")
     elif model_name == "tt":
         train_data = _load_tensor(paths["tt_train"], "Ejecuta src/data/build_tt_dataset.py.")
         val_data = _load_tensor(paths["tt_val"], "Ejecuta src/data/build_tt_dataset.py.")
