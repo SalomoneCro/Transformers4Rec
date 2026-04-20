@@ -5,6 +5,11 @@ import pandas as pd
 import ast
 import os
 
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
+TRAJECTORIES_CSV_PATH = os.path.join(PROJECT_ROOT, "data", "processed", "trajectorys_df.csv")
+
 class RLSequenceDataset(Dataset):
     def __init__(self, dataframe, context_length=20):
         self.data = dataframe.reset_index(drop=True)
@@ -77,7 +82,7 @@ class RLSequenceDataset(Dataset):
 # --- PRUEBA ---
 # Asegúrate de pasar tu dataframe real aquí (ej. df_final o trajectories)
 # Asumiendo que tu dataframe se llama "trajectories"
-trajectories_df = pd.read_csv("/Users/pedro/Desktop/Transformers4Rec/data/processed/trajectorys_df.csv")
+trajectories_df = pd.read_csv(TRAJECTORIES_CSV_PATH)
 
 print("--- Revisando tipos de datos antes de PyTorch ---")
 
