@@ -1,3 +1,4 @@
+import json
 import os
 import random
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -47,6 +48,8 @@ CONFIG = {
     "planner_eval_max_trajectories": 150,  # int or None
     "planner_eval_max_steps_per_traj": 20,  # int or None
     "planner_topk": [5, 10],
+    # None => usa data/processed/splits_seller_groups.json relativo al repo
+    "splits_json_path": None,
 }
 
 
@@ -58,16 +61,33 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def _resolve_paths() -> Tuple[str, str, str, str, str]:
+def _resolve_paths() -> Tuple[str, str, str, str]:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
     processed_dir = os.path.join(project_root, "data", "processed")
-    train_path = os.path.join(processed_dir, "tt_dataset_train.pt")
-    val_path = os.path.join(processed_dir, "tt_dataset_val.pt")
-    test_path = os.path.join(processed_dir, "tt_dataset_test.pt")
     discretizer_path = os.path.join(processed_dir, "tt_discretizer.pt")
     model_path = os.path.join(project_root, "models", "modelo_trajectory_transformer_tokens.pth")
-    return train_path, val_path, test_path, discretizer_path, model_path
+    splits_json_path = str(CONFIG["splits_json_path"] or os.path.join(processed_dir, "splits_seller_groups.json"))
+    return processed_dir, splits_json_path, discretizer_path, model_path
+
+
+def _resolve_split_names(splits_json_path: str) -> Tuple[str, str, List[str]]:
+    if not os.path.exists(splits_json_path):
+        raise FileNotFoundError(
+            f"No existe el split persistido: {splits_json_path}. "
+            "Primero genera el split que quieras usar."
+        )
+    with open(splits_json_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    indices = payload.get("indices", {})
+    required = ("train", "val")
+    missing = [name for name in required if name not in indices]
+    if missing:
+        raise KeyError(f"Faltan splits requeridos en {splits_json_path}: {missing}")
+    test_split_names = [str(name) for name in indices.keys() if str(name).startswith("test")]
+    if not test_split_names:
+        raise KeyError(f"No se encontraron splits de test en {splits_json_path}.")
+    return "train", "val", test_split_names
 
 
 def _load_split_tensor(path: str) -> Dict:
@@ -694,12 +714,22 @@ def main() -> None:
     set_seed(int(CONFIG["seed"]))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    train_path, val_path, test_path, discretizer_path, model_path = _resolve_paths()
-    print(f"Cargando TT splits:\n- {train_path}\n- {val_path}\n- {test_path}")
+    processed_dir, splits_json_path, discretizer_path, model_path = _resolve_paths()
+    train_split_name, val_split_name, test_split_names = _resolve_split_names(splits_json_path)
+    train_path = os.path.join(processed_dir, f"tt_dataset_{train_split_name}.pt")
+    val_path = os.path.join(processed_dir, f"tt_dataset_{val_split_name}.pt")
+    print(f"Cargando TT splits:\n- {train_path}\n- {val_path}")
+    print(f"Split maestro: {splits_json_path}")
+    print("Tests detectados:")
+    for split_name in test_split_names:
+        print(f"- {os.path.join(processed_dir, f'tt_dataset_{split_name}.pt')}")
 
     train_data = _load_split_tensor(train_path)
     val_data = _load_split_tensor(val_path)
-    test_data = _load_split_tensor(test_path)
+    test_splits = {
+        split_name: _load_split_tensor(os.path.join(processed_dir, f"tt_dataset_{split_name}.pt"))
+        for split_name in test_split_names
+    }
 
     transition_dim = int(train_data["transition_dim"])
     num_bins = int(train_data["num_bins"])
@@ -750,22 +780,28 @@ def main() -> None:
         pad_token_id=pad_token_id,
         max_windows=CONFIG["max_val_windows"],
     )
-    test_dataset = TokenWindowDataset(
-        split_data=test_data,
-        block_size=block_size,
-        stride_tokens=stride_tokens,
-        pad_token_id=pad_token_id,
-        max_windows=CONFIG["max_test_windows"],
-    )
-
     batch_size = int(CONFIG["batch_size"])
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+    test_datasets = {
+        split_name: TokenWindowDataset(
+            split_data=test_data,
+            block_size=block_size,
+            stride_tokens=stride_tokens,
+            pad_token_id=pad_token_id,
+            max_windows=CONFIG["max_test_windows"],
+        )
+        for split_name, test_data in test_splits.items()
+    }
+    test_loaders = {
+        split_name: DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+        for split_name, test_dataset in test_datasets.items()
+    }
 
     print(
         "Windows por split -> "
-        f"train={len(train_dataset)}, val={len(val_dataset)}, test={len(test_dataset)}"
+        f"train={len(train_dataset)}, val={len(val_dataset)}, "
+        + " | ".join([f"{split_name}={len(test_datasets[split_name])}" for split_name in test_split_names])
     )
 
     model = TrajectoryTransformerTokenModel(
@@ -946,27 +982,28 @@ def main() -> None:
     torch.save(checkpoint, model_path)
     print(f"Modelo guardado en: {model_path}")
 
-    with torch.no_grad():
-        test_loss, test_token_acc, test_action_token_acc = run_epoch(
-            model=model,
-            loader=test_loader,
-            optimizer=None,
-            criterion=criterion,
-            device=device,
-            grad_clip_norm=float(CONFIG["grad_clip_norm"]),
-            num_bins=num_bins,
-            action_position=action_position,
-            action_dim=action_dim,
-        )
-    test_ppl = float(np.exp(min(test_loss, 20.0)))
-
     print("\n=== Evaluacion Test (token-level) ===")
-    print(
-        f"TT_token_loss={test_loss:.4f} | "
-        f"TT_token_ppl={test_ppl:.4f} | "
-        f"TT_token_acc={test_token_acc:.2f}% | "
-        f"TT_action_token_acc={test_action_token_acc:.2f}%"
-    )
+    for split_name in test_split_names:
+        with torch.no_grad():
+            test_loss, test_token_acc, test_action_token_acc = run_epoch(
+                model=model,
+                loader=test_loaders[split_name],
+                optimizer=None,
+                criterion=criterion,
+                device=device,
+                grad_clip_norm=float(CONFIG["grad_clip_norm"]),
+                num_bins=num_bins,
+                action_position=action_position,
+                action_dim=action_dim,
+            )
+        test_ppl = float(np.exp(min(test_loss, 20.0)))
+        print(
+            f"[{split_name}] "
+            f"TT_token_loss={test_loss:.4f} | "
+            f"TT_token_ppl={test_ppl:.4f} | "
+            f"TT_token_acc={test_token_acc:.2f}% | "
+            f"TT_action_token_acc={test_action_token_acc:.2f}%"
+        )
 
     if bool(CONFIG["planner_eval_enabled"]):
         discretizer_data = _load_discretizer(discretizer_path)
@@ -991,20 +1028,7 @@ def main() -> None:
             logprob_weight=float(CONFIG["planner_logprob_weight"]),
         )
 
-        planner_scores, planner_targets = collect_planner_action_scores(
-            planner=planner,
-            split_data=test_data,
-            transition_dim=transition_dim,
-            action_position=action_position,
-            num_bins=num_bins,
-            action_dim=action_dim,
-            max_trajectories=CONFIG["planner_eval_max_trajectories"],
-            max_steps_per_traj=CONFIG["planner_eval_max_steps_per_traj"],
-            max_action_candidates=CONFIG["planner_eval_action_candidates"],
-        )
-
         topk = [int(k) for k in CONFIG["planner_topk"]]
-        tt_planner_metrics = topk_metrics_from_scores(planner_scores, planner_targets, topk)
         pop_ranking = popularity_ranking_from_train_tokens(
             split_data=train_data,
             transition_dim=transition_dim,
@@ -1012,19 +1036,31 @@ def main() -> None:
             num_bins=num_bins,
             action_dim=action_dim,
         )
-        pop_metrics = topk_metrics_from_fixed_ranking(pop_ranking, planner_targets, topk)
-
         print("\n=== Evaluacion Test (TT-planner) ===")
-        print(
-            "Planner setup -> "
-            f"horizon={int(CONFIG['planner_horizon_transitions'])}, "
-            f"beam_width={int(CONFIG['planner_beam_width'])}, "
-            f"expand_per_beam={int(CONFIG['planner_expand_candidates_per_beam'])}, "
-            f"max_action_candidates={CONFIG['planner_eval_action_candidates']}, "
-            f"eval_samples={int(planner_targets.numel())}"
-        )
-        print(format_metrics("TrajectoryTransformerPlanner", tt_planner_metrics, topk))
-        print(format_metrics("Popularity", pop_metrics, topk))
+        for split_name, test_data in test_splits.items():
+            planner_scores, planner_targets = collect_planner_action_scores(
+                planner=planner,
+                split_data=test_data,
+                transition_dim=transition_dim,
+                action_position=action_position,
+                num_bins=num_bins,
+                action_dim=action_dim,
+                max_trajectories=CONFIG["planner_eval_max_trajectories"],
+                max_steps_per_traj=CONFIG["planner_eval_max_steps_per_traj"],
+                max_action_candidates=CONFIG["planner_eval_action_candidates"],
+            )
+            tt_planner_metrics = topk_metrics_from_scores(planner_scores, planner_targets, topk)
+            pop_metrics = topk_metrics_from_fixed_ranking(pop_ranking, planner_targets, topk)
+            print(
+                f"[{split_name}] Planner setup -> "
+                f"horizon={int(CONFIG['planner_horizon_transitions'])}, "
+                f"beam_width={int(CONFIG['planner_beam_width'])}, "
+                f"expand_per_beam={int(CONFIG['planner_expand_candidates_per_beam'])}, "
+                f"max_action_candidates={CONFIG['planner_eval_action_candidates']}, "
+                f"eval_samples={int(planner_targets.numel())}"
+            )
+            print(format_metrics(f"TrajectoryTransformerPlanner [{split_name}]", tt_planner_metrics, topk))
+            print(format_metrics(f"Popularity [{split_name}]", pop_metrics, topk))
 
 
 if __name__ == "__main__":

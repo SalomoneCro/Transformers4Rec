@@ -13,6 +13,8 @@ from tt_dataset_utils import TTDiscretizer, load_trajectories
 CONFIG = {
     "num_bins": 100,
     "add_stop_token": True,
+    # None => usa data/processed/splits_seller_groups.json relativo al repo
+    "splits_json_path": None,
 }
 
 
@@ -20,8 +22,8 @@ def _resolve_paths() -> Tuple[str, str, str]:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
     trajectory_path = os.path.join(project_root, "data", "processed", "trajectorys_df.csv")
-    splits_path = os.path.join(project_root, "data", "processed", "splits_temporal.json")
     processed_dir = os.path.join(project_root, "data", "processed")
+    splits_path = str(CONFIG["splits_json_path"] or os.path.join(processed_dir, "splits_seller_groups.json"))
     return trajectory_path, splits_path, processed_dir
 
 
@@ -29,16 +31,16 @@ def _load_split_indices(path: str) -> Dict[str, List[int]]:
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"No existe el split persistido: {path}. "
-            "Primero ejecuta src/data/generate_temporal_splits.py."
+            "Primero genera el split que quieras usar."
         )
     with open(path, "r", encoding="utf-8") as f:
         payload = json.load(f)
     indices = payload.get("indices", {})
-    required = ("train", "val", "test")
+    required = ("train", "val")
     missing = [name for name in required if name not in indices]
     if missing:
         raise KeyError(f"Faltan splits requeridos en {path}: {missing}")
-    return {name: [int(x) for x in indices[name]] for name in required}
+    return {str(name): [int(x) for x in split_idx] for name, split_idx in indices.items()}
 
 
 def _build_split_payload(
@@ -96,7 +98,7 @@ def _build_split_payload(
 def main() -> None:
     trajectory_path, splits_path, processed_dir = _resolve_paths()
     print(f"📂 Cargando trayectorias para TT desde: {trajectory_path}")
-    print(f"📂 Reutilizando splits temporales desde: {splits_path}")
+    print(f"📂 Reutilizando split persistido desde: {splits_path}")
 
     trajectories = load_trajectories(trajectory_path)
     split_indices = _load_split_indices(splits_path)
@@ -114,21 +116,23 @@ def main() -> None:
         {
             "source_trajectory_path": trajectory_path,
             "source_splits_path": splits_path,
-            "split_strategy": "temporal_last_timestamp_shared_with_dt_bc",
+            "split_strategy": "persisted_external_split",
             "has_stop_token": bool(CONFIG["add_stop_token"]),
             "num_train_trajectories": len(split_indices["train"]),
             "num_val_trajectories": len(split_indices["val"]),
-            "num_test_trajectories": len(split_indices["test"]),
+            "num_test_trajectories_total": int(
+                sum(len(v) for k, v in split_indices.items() if str(k).startswith("test"))
+            ),
         }
     )
     discretizer_path = os.path.join(processed_dir, "tt_discretizer.pt")
     torch.save(discretizer_payload, discretizer_path)
     print(f"💾 Discretizador TT guardado en: {discretizer_path}")
 
-    for split_name in ("train", "val", "test"):
+    for split_name, split_idx in split_indices.items():
         payload = _build_split_payload(
             split_name=split_name,
-            split_indices=split_indices[split_name],
+            split_indices=split_idx,
             trajectories=trajectories,
             discretizer=discretizer,
             add_stop_token=bool(CONFIG["add_stop_token"]),
