@@ -9,11 +9,20 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset
 
+from torch_runtime_utils import (
+    configure_torch_runtime,
+    dataloader_kwargs,
+    make_grad_scaler,
+    resolve_amp_dtype,
+    resolve_device,
+)
+
 # =========================
 # PANEL DE CONTROL
 # =========================
 CONFIG = {
     "seed": 42,
+    "device": "auto",  # "auto", "cpu", "cuda"
     "epochs": 30,
     "batch_size": 128,
     "lr": 3e-4,
@@ -48,6 +57,15 @@ CONFIG = {
     "planner_eval_max_trajectories": 150,  # int or None
     "planner_eval_max_steps_per_traj": 20,  # int or None
     "planner_topk": [5, 10],
+    "loader_num_workers": None,  # None => auto
+    "loader_pin_memory": None,  # None => True en cuda
+    "loader_persistent_workers": True,
+    "loader_prefetch_factor": 4,
+    "amp_enabled": True,
+    "amp_dtype": "auto",  # "auto", "bfloat16", "float16", "none"
+    "allow_tf32": True,
+    "cudnn_benchmark": True,
+    "matmul_precision": "high",
     # None => usa data/processed/splits_seller_groups.json relativo al repo
     "splits_json_path": None,
 }
@@ -248,9 +266,9 @@ def _prepare_batch(
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     input_ids, targets, valid_mask = batch
-    input_ids = input_ids.to(device)
-    targets = targets.to(device)
-    valid_mask = valid_mask.to(device)
+    input_ids = input_ids.to(device, non_blocking=True)
+    targets = targets.to(device, non_blocking=True)
+    valid_mask = valid_mask.to(device, non_blocking=True)
     return input_ids, targets, valid_mask
 
 
@@ -284,6 +302,8 @@ def run_epoch(
     num_bins: int,
     action_position: int,
     action_dim: int,
+    amp_dtype: Optional[torch.dtype] = None,
+    scaler=None,
 ) -> Tuple[float, float, float]:
     train_mode = optimizer is not None
     model.train(train_mode)
@@ -298,18 +318,26 @@ def run_epoch(
         input_ids, targets, valid_mask = _prepare_batch(batch, device)
 
         if train_mode:
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
 
-        logits = model(input_ids=input_ids, attention_mask=valid_mask)
-        loss = criterion(logits.view(-1, logits.size(-1)), targets.view(-1))
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            logits = model(input_ids=input_ids, attention_mask=valid_mask)
+            loss = criterion(logits.view(-1, logits.size(-1)), targets.view(-1))
         if not torch.isfinite(loss):
             skipped_non_finite += 1
             continue
 
         if train_mode:
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
-            optimizer.step()
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
+                optimizer.step()
 
         with torch.no_grad():
             pred = logits.argmax(dim=-1)
@@ -712,7 +740,27 @@ def checkpoint_selection_score(
 
 def main() -> None:
     set_seed(int(CONFIG["seed"]))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_device(str(CONFIG["device"]))
+    configure_torch_runtime(
+        device=device,
+        allow_tf32=bool(CONFIG["allow_tf32"]),
+        cudnn_benchmark=bool(CONFIG["cudnn_benchmark"]),
+        matmul_precision=str(CONFIG["matmul_precision"]),
+    )
+    amp_dtype = resolve_amp_dtype(
+        device=device,
+        amp_enabled=bool(CONFIG["amp_enabled"]),
+        amp_dtype_cfg=str(CONFIG["amp_dtype"]),
+    )
+    scaler = make_grad_scaler(device, amp_dtype)
+    loader_extra_kwargs = dataloader_kwargs(
+        device=device,
+        num_workers=CONFIG["loader_num_workers"],
+        pin_memory=CONFIG["loader_pin_memory"],
+        persistent_workers=bool(CONFIG["loader_persistent_workers"]),
+        prefetch_factor=CONFIG["loader_prefetch_factor"],
+    )
+    print(f"Device: {device} | amp_dtype={amp_dtype} | loader={loader_extra_kwargs}")
 
     processed_dir, splits_json_path, discretizer_path, model_path = _resolve_paths()
     train_split_name, val_split_name, test_split_names = _resolve_split_names(splits_json_path)
@@ -781,8 +829,8 @@ def main() -> None:
         max_windows=CONFIG["max_val_windows"],
     )
     batch_size = int(CONFIG["batch_size"])
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, **loader_extra_kwargs)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, **loader_extra_kwargs)
     test_datasets = {
         split_name: TokenWindowDataset(
             split_data=test_data,
@@ -794,7 +842,7 @@ def main() -> None:
         for split_name, test_data in test_splits.items()
     }
     test_loaders = {
-        split_name: DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+        split_name: DataLoader(test_dataset, batch_size=batch_size, shuffle=False, **loader_extra_kwargs)
         for split_name, test_dataset in test_datasets.items()
     }
 
@@ -867,6 +915,8 @@ def main() -> None:
             num_bins=num_bins,
             action_position=action_position,
             action_dim=action_dim,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
         )
         with torch.no_grad():
             val_loss, val_token_acc, val_action_token_acc = run_epoch(
@@ -875,11 +925,12 @@ def main() -> None:
                 optimizer=None,
                 criterion=criterion,
                 device=device,
-                grad_clip_norm=float(CONFIG["grad_clip_norm"]),
-                num_bins=num_bins,
-                action_position=action_position,
-                action_dim=action_dim,
-            )
+            grad_clip_norm=float(CONFIG["grad_clip_norm"]),
+            num_bins=num_bins,
+            action_position=action_position,
+            action_dim=action_dim,
+            amp_dtype=amp_dtype,
+        )
 
         planner_val_metrics: Optional[Dict[str, float]] = None
         should_eval_ckpt_planner = needs_planner_for_ckpt and (
@@ -995,6 +1046,7 @@ def main() -> None:
                 num_bins=num_bins,
                 action_position=action_position,
                 action_dim=action_dim,
+                amp_dtype=amp_dtype,
             )
         test_ppl = float(np.exp(min(test_loss, 20.0)))
         print(

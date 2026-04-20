@@ -176,6 +176,8 @@ python src/models/trajectory_transformer_train.py
 - Early stopping por `val_loss` (señal suave)
 - Selección de checkpoint final por métrica de acción en `val` (configurable en `CONFIG`)
 - Guarda `models/modelo_trajectory_transformer_tokens.pth`
+- Si hay GPU Nvidia disponible, usa `cuda` automáticamente por defecto
+- Expone knobs de runtime en `CONFIG`: `device`, `amp_enabled`, `amp_dtype`, `loader_num_workers`, `loader_pin_memory`, `allow_tf32`
 - Puede evaluar `TT-planner` con beam search para ranking de acción inmediata (`HR@K`, `NDCG@K`, `MRR`)
 
 ### 6) Entrenar Decision Transformer
@@ -191,6 +193,8 @@ python src/models/decision_transformer_train.py
 - Entrena sobre subsecuencias de longitud `K = CONFIG["max_context_len"]` dentro de cada split
 - Early stopping por `val_loss` y selección de checkpoint por métrica de acción en `val` (configurable)
 - Guarda `models/modelo_decision_transformer.pth`
+- Si hay GPU Nvidia disponible, usa `cuda` automáticamente por defecto
+- Expone knobs de runtime en `CONFIG`: `device`, `amp_enabled`, `amp_dtype`, `loader_num_workers`, `loader_pin_memory`, `allow_tf32`
 - Puede testear en modo `teacher_forced`, `manual_target_return` o ambos desde `CONFIG["test_eval_mode"]`
 - En `manual_target_return`, el valor inicial se fija con `CONFIG["manual_test_target_return"]`
 - La evaluación recorre trayectorias completas por defecto; `CONFIG["eval_max_steps_per_traj"] = None` evalúa todos los pasos y permite recortar costo si se cambia a un entero
@@ -249,6 +253,7 @@ Todos los scripts principales usan panel `CONFIG` dentro del archivo (sin CLI ob
 - early stopping
 - top-k
 - paths
+- runtime de GPU/AMP y `DataLoader`
 
 ## Nota de versionado
 

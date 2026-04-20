@@ -9,11 +9,20 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset
 
+from torch_runtime_utils import (
+    configure_torch_runtime,
+    dataloader_kwargs,
+    make_grad_scaler,
+    resolve_amp_dtype,
+    resolve_device,
+)
+
 # =========================
 # PANEL DE CONTROL
 # =========================
 CONFIG = {
     "seed": 42,
+    "device": "auto",  # "auto", "cpu", "cuda"
     "epochs": 30,
     "batch_size": 128,
     "lr": 3e-4,
@@ -35,6 +44,15 @@ CONFIG = {
     "test_eval_mode": "both",  # "teacher_forced", "manual_target_return", "both"
     "manual_test_target_return": 3,  # None => usa target_return_hint_quantile sobre train
     "eval_max_steps_per_traj": None,  # int or None; None => evalua todos los pasos
+    "loader_num_workers": None,  # None => auto
+    "loader_pin_memory": None,  # None => True en cuda
+    "loader_persistent_workers": True,
+    "loader_prefetch_factor": 4,
+    "amp_enabled": True,
+    "amp_dtype": "auto",  # "auto", "bfloat16", "float16", "none"
+    "allow_tf32": True,
+    "cudnn_benchmark": True,
+    "matmul_precision": "high",
     # None => usa data/processed/splits_seller_groups.json relativo al repo
     "splits_json_path": None,
 }
@@ -468,11 +486,11 @@ def _prepare_batch(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # Centraliza casting, squeeze y sanitizado de NaN/Inf.
     states, actions, rtgs, timesteps, masks = batch
-    states = torch.nan_to_num(states.to(device), nan=0.0, posinf=0.0, neginf=0.0)
-    actions = actions.squeeze(-1).to(device)
-    rtgs = torch.nan_to_num(rtgs.to(device), nan=0.0, posinf=0.0, neginf=0.0)
-    timesteps = timesteps.to(device)
-    masks = masks.to(device)
+    states = torch.nan_to_num(states.to(device, non_blocking=True), nan=0.0, posinf=0.0, neginf=0.0)
+    actions = actions.squeeze(-1).to(device, non_blocking=True)
+    rtgs = torch.nan_to_num(rtgs.to(device, non_blocking=True), nan=0.0, posinf=0.0, neginf=0.0)
+    timesteps = timesteps.to(device, non_blocking=True)
+    masks = masks.to(device, non_blocking=True)
     return states, actions, rtgs, timesteps, masks
 
 
@@ -483,6 +501,8 @@ def train_one_epoch(
     criterion: nn.Module,
     device: torch.device,
     grad_clip_norm: float,
+    amp_dtype: Optional[torch.dtype] = None,
+    scaler=None,
 ) -> Tuple[float, float]:
     model.train()
     total_loss = 0.0
@@ -493,19 +513,26 @@ def train_one_epoch(
     for batch in loader:
         states, actions, rtgs, timesteps, masks = _prepare_batch(batch, device)
 
-        optimizer.zero_grad()
-        logits = model(states, actions, rtgs, timesteps, masks)
-        logits_valid, targets_valid = _flatten_valid_positions(logits, actions, masks)
-        if targets_valid.numel() == 0:
-            continue
-
-        loss = criterion(logits_valid, targets_valid)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            logits = model(states, actions, rtgs, timesteps, masks)
+            logits_valid, targets_valid = _flatten_valid_positions(logits, actions, masks)
+            if targets_valid.numel() == 0:
+                continue
+            loss = criterion(logits_valid, targets_valid)
         if not torch.isfinite(loss):
             skipped_non_finite += 1
             continue
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
-        optimizer.step()
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
+            optimizer.step()
 
         total_loss += loss.item()
         pred = logits_valid.argmax(dim=1)
@@ -525,6 +552,8 @@ def collect_eval_logits(
     context_len: int,
     batch_size: int,
     max_steps_per_traj: Optional[int] = None,
+    loader_extra_kwargs: Optional[Dict] = None,
+    amp_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     loader = DataLoader(
         DecisionTransformerStepDataset(
@@ -536,8 +565,9 @@ def collect_eval_logits(
         ),
         batch_size=batch_size,
         shuffle=False,
+        **(loader_extra_kwargs or {}),
     )
-    return _collect_eval_logits_from_loader(model=model, loader=loader, device=device)
+    return _collect_eval_logits_from_loader(model=model, loader=loader, device=device, amp_dtype=amp_dtype)
 
 
 def _extract_last_valid_logits(logits: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
@@ -553,6 +583,7 @@ def _collect_eval_logits_from_loader(
     model: DecisionTransformer,
     loader: DataLoader,
     device: torch.device,
+    amp_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     model.eval()
     all_logits: List[torch.Tensor] = []
@@ -561,7 +592,8 @@ def _collect_eval_logits_from_loader(
     for batch in loader:
         states, actions, rtgs, timesteps, masks = _prepare_batch(batch[:5], device)
         targets = batch[5].long()
-        logits = model(states, actions, rtgs, timesteps, masks)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            logits = model(states, actions, rtgs, timesteps, masks)
         logits_last = _extract_last_valid_logits(logits, masks)
         if logits_last.numel() == 0:
             continue
@@ -582,6 +614,8 @@ def collect_eval_logits_manual_target_return(
     batch_size: int,
     initial_target_return: float,
     max_steps_per_traj: Optional[int] = None,
+    loader_extra_kwargs: Optional[Dict] = None,
+    amp_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     loader = DataLoader(
         DecisionTransformerStepDataset(
@@ -594,8 +628,9 @@ def collect_eval_logits_manual_target_return(
         ),
         batch_size=batch_size,
         shuffle=False,
+        **(loader_extra_kwargs or {}),
     )
-    return _collect_eval_logits_from_loader(model=model, loader=loader, device=device)
+    return _collect_eval_logits_from_loader(model=model, loader=loader, device=device, amp_dtype=amp_dtype)
 
 
 def _dcg_gain(rank: int) -> float:
@@ -754,7 +789,27 @@ def resolve_manual_target_return(train_data: Dict) -> float:
 
 def main() -> None:
     set_seed(int(CONFIG["seed"]))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_device(str(CONFIG["device"]))
+    configure_torch_runtime(
+        device=device,
+        allow_tf32=bool(CONFIG["allow_tf32"]),
+        cudnn_benchmark=bool(CONFIG["cudnn_benchmark"]),
+        matmul_precision=str(CONFIG["matmul_precision"]),
+    )
+    amp_dtype = resolve_amp_dtype(
+        device=device,
+        amp_enabled=bool(CONFIG["amp_enabled"]),
+        amp_dtype_cfg=str(CONFIG["amp_dtype"]),
+    )
+    scaler = make_grad_scaler(device, amp_dtype)
+    loader_extra_kwargs = dataloader_kwargs(
+        device=device,
+        num_workers=CONFIG["loader_num_workers"],
+        pin_memory=CONFIG["loader_pin_memory"],
+        persistent_workers=bool(CONFIG["loader_persistent_workers"]),
+        prefetch_factor=CONFIG["loader_prefetch_factor"],
+    )
+    print(f"Device: {device} | amp_dtype={amp_dtype} | loader={loader_extra_kwargs}")
 
     processed_dir, splits_json_path, model_path = _resolve_paths()
     train_split_name, val_split_name, test_split_names = _resolve_split_names(splits_json_path)
@@ -811,7 +866,7 @@ def main() -> None:
         split_data=train_data,
         context_len=context_len,
     )
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, **loader_extra_kwargs)
 
     optimizer = optim.AdamW(
         model.parameters(),
@@ -840,6 +895,8 @@ def main() -> None:
             criterion,
             device,
             grad_clip_norm=float(CONFIG["grad_clip_norm"]),
+            amp_dtype=amp_dtype,
+            scaler=scaler,
         )
         val_logits, val_targets = collect_eval_logits(
             model=model,
@@ -848,6 +905,8 @@ def main() -> None:
             context_len=context_len,
             batch_size=batch_size,
             max_steps_per_traj=eval_max_steps_per_traj,
+            loader_extra_kwargs=loader_extra_kwargs,
+            amp_dtype=amp_dtype,
         )
         if val_targets.numel() == 0:
             val_loss = float("inf")
@@ -936,6 +995,8 @@ def main() -> None:
                 context_len=context_len,
                 batch_size=batch_size,
                 max_steps_per_traj=eval_max_steps_per_traj,
+                loader_extra_kwargs=loader_extra_kwargs,
+                amp_dtype=amp_dtype,
             )
             dt_metrics = topk_metrics_from_logits(test_logits, test_targets, topk)
             pop_metrics = topk_metrics_from_fixed_ranking(popularity_rank, test_targets, topk)
@@ -960,6 +1021,8 @@ def main() -> None:
                 batch_size=batch_size,
                 initial_target_return=manual_target_return,
                 max_steps_per_traj=eval_max_steps_per_traj,
+                loader_extra_kwargs=loader_extra_kwargs,
+                amp_dtype=amp_dtype,
             )
             dt_manual_metrics = topk_metrics_from_logits(manual_logits, manual_targets, topk)
             pop_manual_metrics = topk_metrics_from_fixed_ranking(popularity_rank, manual_targets, topk)

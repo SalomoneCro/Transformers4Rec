@@ -29,6 +29,13 @@ from trajectory_transformer_train import (
     run_epoch as tt_run_epoch,
     topk_metrics_from_scores as tt_topk_metrics_from_scores,
 )
+from torch_runtime_utils import (
+    configure_torch_runtime,
+    dataloader_kwargs,
+    make_grad_scaler,
+    resolve_amp_dtype,
+    resolve_device,
+)
 
 # =========================
 # PANEL DE CONTROL
@@ -68,6 +75,15 @@ CONFIG = {
     "tt_topk": [5, 10],
     "dt_topk": [5, 10],
     "dt_eval_max_steps_per_traj": None,  # int o None
+    "loader_num_workers": None,  # None => auto
+    "loader_pin_memory": None,  # None => True en cuda
+    "loader_persistent_workers": True,
+    "loader_prefetch_factor": 4,
+    "amp_enabled": True,
+    "amp_dtype": "auto",  # "auto", "bfloat16", "float16", "none"
+    "allow_tf32": True,
+    "cudnn_benchmark": True,
+    "matmul_precision": "high",
     # Espacios de busqueda separados por modelo
     "search_space_dt": {
         "lr": {"type": "numeric", "min": 1e-4, "max": 1e-3, "steps": 3, "dtype": "float"},
@@ -99,16 +115,6 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-
-
-def resolve_device(device_cfg: str) -> torch.device:
-    if device_cfg == "cpu":
-        return torch.device("cpu")
-    if device_cfg == "cuda":
-        return torch.device("cuda")
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
 def _resolve_paths() -> Dict[str, str]:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
@@ -216,6 +222,8 @@ def run_trial_dt(
     test_data: Dict,
     device: torch.device,
     training_cfg: Dict,
+    loader_extra_kwargs: Dict,
+    amp_dtype: Optional[torch.dtype],
 ) -> Dict:
     batch_size = int(hp["batch_size"])
     topk = [int(k) for k in CONFIG["dt_topk"]]
@@ -238,6 +246,7 @@ def run_trial_dt(
         ),
         batch_size=batch_size,
         shuffle=True,
+        **loader_extra_kwargs,
     )
     model = DecisionTransformer(
         state_dim=state_dim,
@@ -255,6 +264,7 @@ def run_trial_dt(
         lr=float(hp["lr"]),
         weight_decay=float(hp["weight_decay"]),
     )
+    scaler = make_grad_scaler(device, amp_dtype)
     criterion = nn.CrossEntropyLoss()
     epochs = int(training_cfg["epochs"])
     patience = int(training_cfg["early_stopping_patience"])
@@ -283,6 +293,8 @@ def run_trial_dt(
             criterion=criterion,
             device=device,
             grad_clip_norm=grad_clip_norm,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
         )
         train_loss_last = float(train_loss)
         train_acc_last = float(train_acc)
@@ -294,6 +306,8 @@ def run_trial_dt(
             context_len=context_len,
             batch_size=batch_size,
             max_steps_per_traj=CONFIG["dt_eval_max_steps_per_traj"],
+            loader_extra_kwargs=loader_extra_kwargs,
+            amp_dtype=amp_dtype,
         )
         if val_targets.numel() == 0 or (val_logits.numel() > 0 and not torch.isfinite(val_logits).all()):
             val_loss = float("inf")
@@ -333,6 +347,8 @@ def run_trial_dt(
         context_len=context_len,
         batch_size=batch_size,
         max_steps_per_traj=CONFIG["dt_eval_max_steps_per_traj"],
+        loader_extra_kwargs=loader_extra_kwargs,
+        amp_dtype=amp_dtype,
     )
     test_metrics = dt_topk_metrics_from_logits(test_logits, test_targets, topk)
     elapsed = time.time() - t0
@@ -389,6 +405,8 @@ def run_trial_tt(
     discretizer_data: Dict,
     device: torch.device,
     training_cfg: Dict,
+    loader_extra_kwargs: Dict,
+    amp_dtype: Optional[torch.dtype],
 ) -> Dict:
     checkpoint_metric_name = str(CONFIG["checkpoint_selection_metric_tt"]).strip().lower()
     ckpt_k = int(CONFIG["checkpoint_selection_k"])
@@ -429,9 +447,9 @@ def run_trial_tt(
         stride_tokens=stride_tokens,
         pad_token_id=pad_token_id,
     )
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, **loader_extra_kwargs)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, **loader_extra_kwargs)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, **loader_extra_kwargs)
 
     model = TrajectoryTransformerTokenModel(
         vocab_size=model_vocab_size,
@@ -447,6 +465,7 @@ def run_trial_tt(
         lr=float(hp["lr"]),
         weight_decay=float(hp["weight_decay"]),
     )
+    scaler = make_grad_scaler(device, amp_dtype)
     criterion = nn.CrossEntropyLoss(ignore_index=-100)
 
     epochs = int(training_cfg["epochs"])
@@ -500,6 +519,8 @@ def run_trial_tt(
             num_bins=num_bins,
             action_position=action_position,
             action_dim=action_dim,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
         )
         train_loss_last = float(train_loss)
         train_token_acc_last = float(train_token_acc)
@@ -516,6 +537,7 @@ def run_trial_tt(
                 num_bins=num_bins,
                 action_position=action_position,
                 action_dim=action_dim,
+                amp_dtype=amp_dtype,
             )
         val_loss_last = float(val_loss)
         val_action_token_acc_last = float(val_action_token_acc)
@@ -574,6 +596,7 @@ def run_trial_tt(
             num_bins=num_bins,
             action_position=action_position,
             action_dim=action_dim,
+            amp_dtype=amp_dtype,
         )
 
     topk = [int(k) for k in CONFIG["tt_topk"]]
@@ -637,6 +660,8 @@ def run_model_grid(
     paths: Dict[str, str],
     device: torch.device,
     training_cfg: Dict,
+    loader_extra_kwargs: Dict,
+    amp_dtype: Optional[torch.dtype],
 ) -> List[Dict]:
     if model_name == "dt":
         train_data = _load_tensor(paths["dt_train"], "Ejecuta src/data/build_dt_dataset.py.")
@@ -664,6 +689,8 @@ def run_model_grid(
                 test_data=test_data,
                 device=device,
                 training_cfg=training_cfg,
+                loader_extra_kwargs=loader_extra_kwargs,
+                amp_dtype=amp_dtype,
             )
         else:
             result = run_trial_tt(
@@ -674,6 +701,8 @@ def run_model_grid(
                 discretizer_data=discretizer_data,
                 device=device,
                 training_cfg=training_cfg,
+                loader_extra_kwargs=loader_extra_kwargs,
+                amp_dtype=amp_dtype,
             )
         results.append(result)
         print(
@@ -687,7 +716,26 @@ def run_model_grid(
 def main() -> None:
     set_seed(int(CONFIG["seed"]))
     device = resolve_device(str(CONFIG["device"]))
+    configure_torch_runtime(
+        device=device,
+        allow_tf32=bool(CONFIG["allow_tf32"]),
+        cudnn_benchmark=bool(CONFIG["cudnn_benchmark"]),
+        matmul_precision=str(CONFIG["matmul_precision"]),
+    )
+    amp_dtype = resolve_amp_dtype(
+        device=device,
+        amp_enabled=bool(CONFIG["amp_enabled"]),
+        amp_dtype_cfg=str(CONFIG["amp_dtype"]),
+    )
+    loader_extra_kwargs = dataloader_kwargs(
+        device=device,
+        num_workers=CONFIG["loader_num_workers"],
+        pin_memory=CONFIG["loader_pin_memory"],
+        persistent_workers=bool(CONFIG["loader_persistent_workers"]),
+        prefetch_factor=CONFIG["loader_prefetch_factor"],
+    )
     print(f"Device: {device}")
+    print(f"AMP dtype: {amp_dtype} | loader={loader_extra_kwargs}")
 
     paths = _resolve_paths()
     models_to_run = list(CONFIG["models_to_run"])
@@ -730,13 +778,15 @@ def main() -> None:
             paths=paths,
             device=device,
             training_cfg=CONFIG["training"],
+            loader_extra_kwargs=loader_extra_kwargs,
+            amp_dtype=amp_dtype,
         )
         all_results.extend(model_results)
 
-    ensure_dir(CONFIG["save_dir"])
+    ensure_dir(paths["save_dir"])
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_csv = os.path.join(CONFIG["save_dir"], f"grid_search_results_{ts}.csv")
-    out_best = os.path.join(CONFIG["save_dir"], f"grid_search_best_{ts}.json")
+    out_csv = os.path.join(paths["save_dir"], f"grid_search_results_{ts}.csv")
+    out_best = os.path.join(paths["save_dir"], f"grid_search_best_{ts}.json")
     save_results_csv(all_results, out_csv)
 
     best = best_per_model(all_results)
