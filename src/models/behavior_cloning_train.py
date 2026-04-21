@@ -8,6 +8,8 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
 
+from torch_runtime_utils import load_torch_artifact
+
 # =========================
 # PANEL DE CONTROL
 # =========================
@@ -62,7 +64,7 @@ def _load_split_tensor(path: str) -> Dict[str, torch.Tensor]:
             f"No existe el split tensorizado: {path}. "
             "Primero ejecuta src/data/generate_temporal_splits.py para preparar train/val/test."
         )
-    return torch.load(path)
+    return load_torch_artifact(path)
 
 
 def _build_loader(

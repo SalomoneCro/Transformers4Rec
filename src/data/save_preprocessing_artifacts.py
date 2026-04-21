@@ -10,8 +10,9 @@ from sklearn.preprocessing import LabelEncoder, StandardScaler
 # PANEL DE CONTROL
 # =========================
 CONFIG = {
-    "raw_csv_path": "/Users/pedro/Desktop/Transformers4Rec/data/raw/202512_data_train_SC_GMV.csv",
-    "output_json_path": "/Users/pedro/Desktop/Transformers4Rec/data/processed/preprocessing_artifacts.json",
+    # None => usa paths relativos al repo
+    "raw_csv_path": None,
+    "output_json_path": None,
     "id_col": "CUS_CUST_ID_SEL",
     "time_col": "SELLER_TIMESTAMP",
     "action_col": "CARD_KEY_CLICK",
@@ -21,6 +22,15 @@ CONFIG = {
     "categorical_cols": ["SIT_SITE_ID", "SELLER_SEGMENT", "REP_CURRENT_LEVEL"],
     "min_sequence_length": 2,
 }
+
+
+def _resolve_config(config: Dict) -> Dict:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    project_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
+    resolved = dict(config)
+    resolved["raw_csv_path"] = str(config["raw_csv_path"] or os.path.join(project_root, "data", "raw", "202512_data_train_SC_GMV.csv"))
+    resolved["output_json_path"] = str(config["output_json_path"] or os.path.join(project_root, "data", "processed", "preprocessing_artifacts.json"))
+    return resolved
 
 
 def build_artifacts(config: Dict) -> Dict:
@@ -122,8 +132,9 @@ def build_artifacts(config: Dict) -> Dict:
 
 
 def main() -> None:
-    artifacts = build_artifacts(CONFIG)
-    out_path = CONFIG["output_json_path"]
+    resolved_config = _resolve_config(CONFIG)
+    artifacts = build_artifacts(resolved_config)
+    out_path = resolved_config["output_json_path"]
     out_dir = os.path.dirname(out_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
