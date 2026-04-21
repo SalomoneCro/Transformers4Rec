@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader, Dataset
 from torch_runtime_utils import (
     configure_torch_runtime,
     dataloader_kwargs,
+    load_torch_artifact,
     make_grad_scaler,
     resolve_amp_dtype,
     resolve_device,
@@ -100,7 +101,7 @@ def _load_split_tensor(path: str) -> Dict:
             f"No existe el split DT: {path}. "
             "Primero ejecuta src/data/build_dt_dataset.py."
         )
-    data = torch.load(path)
+    data = load_torch_artifact(path)
     required = (
         "states_list",
         "actions_list",

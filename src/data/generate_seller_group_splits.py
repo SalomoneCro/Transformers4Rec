@@ -31,6 +31,13 @@ CONFIG = {
 }
 
 
+def _torch_load_compat(path: str):
+    try:
+        return torch.load(path, weights_only=False)
+    except TypeError:
+        return torch.load(path)
+
+
 def _resolve_paths() -> Tuple[str, str, str, str]:
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
@@ -47,7 +54,7 @@ def _load_tensor_dataset(path: str) -> Dict[str, torch.Tensor]:
             f"No existe el dataset tensorizado: {path}. "
             "Primero ejecuta src/data/data_transform2torch.py."
         )
-    return torch.load(path)
+    return _torch_load_compat(path)
 
 
 def _cluster_to_group_map(group_definitions: Dict[str, List[str]]) -> Dict[str, str]:

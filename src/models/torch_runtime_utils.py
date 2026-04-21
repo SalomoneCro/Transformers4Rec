@@ -57,7 +57,16 @@ def resolve_amp_dtype(
 
 def make_grad_scaler(device: torch.device, amp_dtype: Optional[torch.dtype]):
     use_fp16_scaler = device.type == "cuda" and amp_dtype == torch.float16
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda", enabled=use_fp16_scaler)
     return torch.cuda.amp.GradScaler(enabled=use_fp16_scaler)
+
+
+def load_torch_artifact(path: str):
+    try:
+        return torch.load(path, weights_only=False)
+    except TypeError:
+        return torch.load(path)
 
 
 def dataloader_kwargs(

@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader, Dataset
 from torch_runtime_utils import (
     configure_torch_runtime,
     dataloader_kwargs,
+    load_torch_artifact,
     make_grad_scaler,
     resolve_amp_dtype,
     resolve_device,
@@ -114,7 +115,7 @@ def _load_split_tensor(path: str) -> Dict:
             f"No existe el split TT: {path}. "
             "Primero ejecuta src/data/build_tt_dataset.py."
         )
-    data = torch.load(path)
+    data = load_torch_artifact(path)
     required = (
         "token_trajectories",
         "transition_dim",
@@ -137,7 +138,7 @@ def _load_discretizer(path: str) -> Dict:
             f"No existe el discretizador TT: {path}. "
             "Primero ejecuta src/data/build_tt_dataset.py."
         )
-    data = torch.load(path)
+    data = load_torch_artifact(path)
     required = ("reward_thresholds", "value_thresholds")
     missing = [key for key in required if key not in data]
     if missing:

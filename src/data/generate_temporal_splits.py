@@ -33,13 +33,20 @@ def _resolve_paths() -> Tuple[str, str, str]:
     return tensor_path, trajectory_path, processed_dir
 
 
+def _torch_load_compat(path: str):
+    try:
+        return torch.load(path, weights_only=False)
+    except TypeError:
+        return torch.load(path)
+
+
 def _load_tensor_dataset(path: str) -> Dict[str, torch.Tensor]:
     if not os.path.exists(path):
         raise FileNotFoundError(
             f"No existe el dataset tensorizado: {path}. "
             "Primero ejecuta src/data/data_transform2torch.py."
         )
-    return torch.load(path)
+    return _torch_load_compat(path)
 
 
 def _parse_last_timestamp(value: str) -> pd.Timestamp:

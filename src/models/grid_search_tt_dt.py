@@ -32,6 +32,7 @@ from trajectory_transformer_train import (
 from torch_runtime_utils import (
     configure_torch_runtime,
     dataloader_kwargs,
+    load_torch_artifact,
     make_grad_scaler,
     resolve_amp_dtype,
     resolve_device,
@@ -135,7 +136,7 @@ def _resolve_paths() -> Dict[str, str]:
 def _load_tensor(path: str, error_hint: str) -> Dict:
     if not os.path.exists(path):
         raise FileNotFoundError(f"No existe: {path}. {error_hint}")
-    return torch.load(path)
+    return load_torch_artifact(path)
 
 
 def values_from_spec(spec: Dict) -> List:
