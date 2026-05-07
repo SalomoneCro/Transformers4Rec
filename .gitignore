@@ -13,6 +13,8 @@ env/
 # --- Python Cache y Compilados ---
 __pycache__/
 *.pyc
+.matplotlib-cache/
+.cache/
 
 # --- Notebooks ---
 .ipynb_checkpoints/

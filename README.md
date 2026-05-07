@@ -9,12 +9,13 @@ Modelos implementados:
 - `Behavior Cloning (MLP)` en `src/models/behavior_cloning_train.py`
 - `Trajectory Transformer` en `src/models/trajectory_transformer_train.py`
 - `Decision Transformer` en `src/models/decision_transformer_train.py`
+- `Evaluación comparativa final` en `src/models/evaluate_model_comparison.py`
 - `Grid Search` para `TT/DT` en `src/models/grid_search_tt_dt.py`
 
 Pipeline reproducible:
-- Split temporal persistido (`train/val/test`)
+- Split por grupos de sellers persistido (`train/val/test_pro/test_new/test_growth/test_mostly`)
 - Artefactos de preprocesamiento persistidos (mapeo de acciones, scaler, columnas de estado)
-- Métricas consistentes entre modelos: `HR@K`, `NDCG@K`, `MRR`
+- Métricas consistentes entre modelos y cohortes: `HR@K`, `NDCG@K`, `MRR`
 
 ## Estructura relevante
 
@@ -31,6 +32,7 @@ src/
     behavior_cloning_train.py
     trajectory_transformer_train.py
     decision_transformer_train.py
+    evaluate_model_comparison.py
     grid_search_tt_dt.py
 data/
   raw/
@@ -63,7 +65,7 @@ Genera `data/processed/tensor_dataset.pt` con:
 - `attention_mask`
 
 Uso actual:
-- `Behavior Cloning` sigue usando este artefacto legacy
+- `Behavior Cloning` usa los tensores por grupo generados desde este artefacto base
 - `Decision Transformer` y `Trajectory Transformer` ahora construyen sus propios datasets a partir de trayectorias completas
 
 ### 2) Generar artefactos de preprocesamiento
@@ -159,9 +161,9 @@ Este script:
 python src/models/behavior_cloning_train.py
 ```
 
-- Usa los splits persistidos ya generados
+- Usa `splits_seller_groups.json` y los artefactos `tensor_dataset_group_*`
 - Entrena BC y guarda `models/modelo_baseline_bc.pth`
-- Reporta métricas en test para BC y Popularity
+- Reporta métricas por `test_pro`, `test_new`, `test_growth`, `test_mostly` para BC y Popularity
 
 ### 5) Entrenar Trajectory Transformer
 
@@ -201,11 +203,169 @@ python src/models/decision_transformer_train.py
 - En modo `both`, el bloque `teacher_forced` imprime un resumen del `rtg` real observado en test para contextualizar la comparación
 - Expone inferencia paper-style mediante `DecisionTransformer.get_action(...)`, donde el `target return` debe fijarse manualmente
 
+### 7) Generar cuadros comparativos finales
+
+```bash
+python src/models/evaluate_model_comparison.py
+```
+
+Este script es el punto de entrada para obtener las tablas finales de comparación. No usa `grid_search`.
+Para correrlo en una VM y generar tambien las imagenes de cada tabla, usar `scripts/run_full_model_comparison_vm.py`.
+
+Modelos evaluados:
+- `Popularity`
+- `Behavior Cloning`
+- `Decision Transformer`
+- `Trajectory Transformer`
+
+Conjuntos de testeo:
+- `test_pro`
+- `test_new`
+- `test_growth`
+- `test_mostly`
+
+Métricas reportadas:
+- `HR@5`
+- `HR@10`
+- `NDCG@5`
+- `NDCG@10`
+- `MRR`
+- `Latencia` por modelo y por split (`segundos totales` y `ms/sample`)
+
+Configuracion final de `Decision Transformer`:
+- `CONFIG["dt_eval_modes"] = ["manual_target_return"]`
+- `manual_target_return = p90 del RTG inicial observado en train * 1.25`
+- el mismo `manual_target_return` se usa para `test_pro`, `test_new`, `test_growth` y `test_mostly`
+
+Configuracion de prueba para `Trajectory Transformer`:
+- `tt_planner_horizon_transitions = 2`
+- `tt_planner_eval_action_candidates = 8`
+- `tt_planner_eval_max_trajectories = 30`
+- `tt_planner_eval_max_steps_per_traj = 3`
+
+Artefactos requeridos antes de correr:
+- `data/processed/splits_seller_groups.json`
+- `data/processed/tensor_dataset_group_train.pt`
+- `data/processed/tensor_dataset_group_val.pt`
+- `data/processed/tensor_dataset_group_test_pro.pt`
+- `data/processed/tensor_dataset_group_test_new.pt`
+- `data/processed/tensor_dataset_group_test_growth.pt`
+- `data/processed/tensor_dataset_group_test_mostly.pt`
+- `data/processed/dt_dataset_train.pt`
+- `data/processed/dt_dataset_val.pt`
+- `data/processed/dt_dataset_test_pro.pt`
+- `data/processed/dt_dataset_test_new.pt`
+- `data/processed/dt_dataset_test_growth.pt`
+- `data/processed/dt_dataset_test_mostly.pt`
+- `data/processed/tt_dataset_train.pt`
+- `data/processed/tt_dataset_val.pt`
+- `data/processed/tt_dataset_test_pro.pt`
+- `data/processed/tt_dataset_test_new.pt`
+- `data/processed/tt_dataset_test_growth.pt`
+- `data/processed/tt_dataset_test_mostly.pt`
+- `data/processed/tt_discretizer.pt`
+- `models/modelo_baseline_bc.pth`
+- `models/modelo_decision_transformer.pth`
+- `models/modelo_trajectory_transformer_tokens.pth`
+
+Orden recomendado para regenerar todo desde datos procesados, si hiciera falta:
+
+```bash
+python src/data/generate_seller_group_splits.py
+python src/data/build_dt_dataset.py
+python src/data/build_tt_dataset.py
+python src/models/behavior_cloning_train.py
+python src/models/decision_transformer_train.py
+python src/models/trajectory_transformer_train.py
+python src/models/evaluate_model_comparison.py
+```
+
+Si los datasets y checkpoints anteriores ya existen, no hace falta reentrenar. Para la evaluacion final completa, el comando recomendado es:
+
+```bash
+python -u scripts/run_full_model_comparison_vm.py
+```
+
+Salidas principales:
+- `data/processed/model_comparison/model_comparison_long.csv`
+- `data/processed/model_comparison/comparison_pro.csv`
+- `data/processed/model_comparison/comparison_new.csv`
+- `data/processed/model_comparison/comparison_growth.csv`
+- `data/processed/model_comparison/comparison_mostly.csv`
+- `data/processed/model_comparison/comparison_metric_HR_at_5.csv`
+- `data/processed/model_comparison/comparison_metric_HR_at_10.csv`
+- `data/processed/model_comparison/comparison_metric_NDCG_at_5.csv`
+- `data/processed/model_comparison/comparison_metric_NDCG_at_10.csv`
+- `data/processed/model_comparison/comparison_metric_MRR.csv`
+- `data/processed/model_comparison/model_latency_long.csv`
+- `data/processed/model_comparison/model_latency_totals.csv`
+- `data/processed/model_comparison/images/*.png`
+
+Formato de las salidas:
+- `model_comparison_long.csv`: una fila por combinación `test_split + model + eval_mode`. Es el formato más cómodo para análisis posterior en Python/R.
+- `comparison_pro.csv`, `comparison_new.csv`, `comparison_growth.csv`, `comparison_mostly.csv`: una tabla por conjunto de testeo, con modelos como filas y métricas como columnas.
+- `comparison_metric_*.csv`: una tabla por métrica, con modelos como filas y cohortes como columnas. Este formato sirve directamente para cuadros de tesis.
+- `model_latency_long.csv`: latencia por `model + eval_mode + split`, incluyendo `latency_seconds` y `latency_ms_per_sample`.
+- `model_latency_totals.csv`: latencia agregada por `model + eval_mode` sobre todos los splits evaluados.
+- `images/*.png`: una imagen por cada tabla CSV generada.
+- `manifest.json`: índice de archivos generados.
+
+Configuración relevante en `src/models/evaluate_model_comparison.py`:
+- `CONFIG["models"]`: permite evaluar un subconjunto de modelos.
+- `CONFIG["topk"]`: controla los `K` reportados en `HR@K` y `NDCG@K`.
+- `CONFIG["dt_eval_modes"]`: en la evaluacion final usa `manual_target_return`.
+- `CONFIG["dt_target_return_hint_quantile"]`: cuantil del RTG inicial observado en train; por defecto `0.9`.
+- `CONFIG["dt_target_return_multiplier"]`: multiplicador aplicado al cuantil anterior; por defecto `1.25`.
+- `CONFIG["dt_eval_max_steps_per_traj"]`: permite limitar pasos evaluados por trayectoria para DT.
+- `CONFIG["tt_planner_eval_max_trajectories"]`: permite limitar cantidad de trayectorias evaluadas por cohorte para TT-planner.
+- `CONFIG["tt_planner_eval_max_steps_per_traj"]`: permite limitar pasos evaluados por trayectoria para TT-planner.
+- `CONFIG["tt_planner_eval_action_candidates"]`: permite limitar acciones candidatas del planner para acelerar TT.
+
+Nota sobre costo: `Trajectory Transformer` se evalúa como `TT-planner`, con beam search. Si se deja `tt_planner_eval_max_trajectories = None` y `tt_planner_eval_max_steps_per_traj = None`, evalúa todo el split y puede tardar bastante. Para una corrida rápida de prueba se puede fijar, por ejemplo, `50` trayectorias y `10` pasos por trayectoria.
+
+Nota metodológica: todas las métricas son offline y comparan el ranking de acciones recomendado contra la acción observada en el log. No estiman reward contrafactual de acciones no tomadas.
+
+### 7b) Ejecutar evaluacion completa dentro de la VM
+
+Si ya copiaste el repo a la VM y ya entraste por SSH, correr estos comandos dentro de la consola de la VM.
+
+Entrar a la carpeta del repo:
+
+```bash
+cd ~/Transformers4Rec
+```
+
+Crear entorno e instalar dependencias:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r requirements.txt
+```
+
+Ejecutar la evaluacion completa y dejarla corriendo aunque cierres la terminal:
+
+```bash
+nohup .venv/bin/python -u scripts/run_full_model_comparison_vm.py > vm_evaluation.log 2>&1 &
+```
+
+Ver progreso:
+
+```bash
+tail -f vm_evaluation.log
+```
+
+Cuando el log muestre `Listo.`, los resultados quedan en:
+- `data/processed/model_comparison/`
+- `data/processed/model_comparison/images/`
+
 ## Grid Search TT/DT
 
 ```bash
 python src/models/grid_search_tt_dt.py
 ```
+
+El grid search queda como herramienta auxiliar de exploración de hiperparámetros. No forma parte del flujo de generación de cuadros comparativos finales; para eso usar `src/models/evaluate_model_comparison.py`.
 
 Características:
 - Selección de modelo(s): `tt`, `dt` o ambos
@@ -228,7 +388,7 @@ Todas las evaluaciones usan:
 - `NDCG@K`
 - `MRR`
 
-Con el mismo esquema de datos y split para asegurar comparabilidad entre BC, TT y DT.
+Con el mismo esquema de datos y split para asegurar comparabilidad entre Popularity, BC, DT y TT.
 
 Nota para `Decision Transformer`:
 - El entrenamiento usa subsecuencias tipo paper sobre trayectorias completas, no un único tensor truncado por trayectoria.
@@ -254,6 +414,49 @@ Todos los scripts principales usan panel `CONFIG` dentro del archivo (sin CLI ob
 - top-k
 - paths
 - runtime de GPU/AMP y `DataLoader`
+
+## Estructura tentativa del informe de tesis
+
+Bloques sugeridos para una tesis escrita de `50-70` páginas A4 en LaTeX:
+
+1) Introducción y problema
+- Contexto de negocio y motivación.
+- Definición del problema de recomendación secuencial.
+- Objetivo general, objetivos específicos y contribuciones.
+
+2) Enfoque clásico con RL
+- Por qué el problema puede formularse como RL.
+- Fundamentos matemáticos: MDP, política, retorno, value, Bellman.
+- Marco de offline RL y supuestos.
+
+3) Limitaciones del enfoque clásico
+- Riesgos de extrapolación offline.
+- Dificultades de evaluación y costo computacional.
+- Brecha entre formulación teórica y uso práctico en este dominio.
+
+4) Fundamentos de Transformers
+- Self-attention y modelado autoregresivo.
+- Por qué los Transformers son adecuados para secuencias de decisiones.
+
+5) Adaptación al problema: DT y TT
+- Decision Transformer y Trajectory Transformer.
+- Intuición de cada variante, ventajas y tradeoffs.
+- Baselines de comparación (`Popularity`, `Behavior Cloning`).
+
+6) Datos, pipeline y protocolo experimental
+- Descripción de datos y cohorts (`pro/new/growth/mostly`).
+- Splits, artefactos, entrenamiento y evaluación reproducible.
+- Métricas de calidad (`HR@K`, `NDCG@K`, `MRR`) y costo (`latencia`).
+
+7) Resultados y discusión
+- Resultados por modelo y por cohorte.
+- Análisis de sensibilidad (ej. parámetros del planner TT).
+- Interpretación técnica y de negocio.
+
+8) Conclusiones, limitaciones y trabajo futuro
+- Síntesis de hallazgos frente a los objetivos.
+- Amenazas a la validez.
+- Líneas de mejora (online eval, tuning, robustez, escalabilidad).
 
 ## Nota de versionado
 
