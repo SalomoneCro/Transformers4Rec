@@ -46,8 +46,8 @@ CONFIG = {
     "checkpoint_selection_k": 10,
     "checkpoint_selection_eval_every_n_epochs": 1,
     "checkpoint_selection_planner_max_trajectories": 30,
-    "checkpoint_selection_planner_max_steps_per_traj": 5,
-    "checkpoint_selection_planner_action_candidates": 12,
+    "checkpoint_selection_planner_max_steps_per_traj": 3,
+    "checkpoint_selection_planner_action_candidates": 8,
     "planner_eval_enabled": False,
     "planner_horizon_transitions": 3,
     "planner_beam_width": 8,
@@ -580,6 +580,13 @@ def collect_planner_action_scores(
     all_targets: List[int] = []
 
     for traj_idx in range(traj_limit):
+        if traj_idx == 0 or (traj_idx + 1) % 25 == 0 or traj_idx + 1 == traj_limit:
+            print(
+                "TT-planner progreso -> "
+                f"trayectoria {traj_idx + 1}/{traj_limit}, "
+                f"muestras_eval={len(all_targets)}",
+                flush=True,
+            )
         tokens = token_trajectories[traj_idx].long()
         num_transitions = int(transition_lengths[traj_idx].item())
         if num_transitions <= 0:
@@ -685,6 +692,8 @@ def topk_metrics_from_fixed_ranking(
         metrics["MRR"] = 0.0
         return metrics
 
+    ranking = ranking.cpu()
+    targets = targets.cpu()
     rank_map = torch.empty_like(ranking)
     rank_map[ranking] = torch.arange(1, len(ranking) + 1)
     ranks_np = rank_map[targets].numpy()
