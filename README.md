@@ -182,6 +182,12 @@ python src/models/trajectory_transformer_train.py
 - Expone knobs de runtime en `CONFIG`: `device`, `amp_enabled`, `amp_dtype`, `loader_num_workers`, `loader_pin_memory`, `allow_tf32`
 - Puede evaluar `TT-planner` con beam search para ranking de acción inmediata (`HR@K`, `NDCG@K`, `MRR`)
 
+Nota metodológica para `Trajectory Transformer`:
+- El entrenamiento optimiza un objetivo `token-level` autoregresivo (predicción de tokens de la trayectoria).
+- La evaluación final de recomendación usa `TT-planner` (beam search) para rankear acciones inmediatas.
+- Por lo tanto, el objetivo de entrenamiento y el objetivo de evaluación no son idénticos: se usa una proxy en train y una métrica de decisión en test.
+- Esta diferencia puede hacer que el testeo sea más lento que el entrenamiento, porque el planner realiza inferencia secuencial y combinatoria por paso.
+
 ### 6) Entrenar Decision Transformer
 
 ```bash
@@ -403,6 +409,9 @@ Nota para `Trajectory Transformer`:
 - La evaluación `TT-planner` rankea acciones inmediatas inducidas por planning con beam search.
 - La selección de checkpoint puede usar métrica planner en `val`, manteniendo `early stopping` por `val_loss`.
 - Cuando hay múltiples `test_*`, el script evalúa y reporta cada cohorte por separado.
+- El entrenamiento está orientado a `token loss`, mientras que la evaluación de recomendación usa `planning`.
+- La evaluación con planner depende de parámetros como `horizon`, `beam_width` y cantidad de acciones candidatas.
+- Si esos parámetros son altos o no se acotan, la latencia de evaluación puede superar ampliamente el tiempo de entrenamiento.
 
 ## Configuración
 
