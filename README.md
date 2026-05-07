@@ -415,6 +415,49 @@ Todos los scripts principales usan panel `CONFIG` dentro del archivo (sin CLI ob
 - paths
 - runtime de GPU/AMP y `DataLoader`
 
+## Estructura tentativa del informe de tesis
+
+Bloques sugeridos para una tesis escrita de `50-70` páginas A4 en LaTeX:
+
+1) Introducción y problema
+- Contexto de negocio y motivación.
+- Definición del problema de recomendación secuencial.
+- Objetivo general, objetivos específicos y contribuciones.
+
+2) Enfoque clásico con RL
+- Por qué el problema puede formularse como RL.
+- Fundamentos matemáticos: MDP, política, retorno, value, Bellman.
+- Marco de offline RL y supuestos.
+
+3) Limitaciones del enfoque clásico
+- Riesgos de extrapolación offline.
+- Dificultades de evaluación y costo computacional.
+- Brecha entre formulación teórica y uso práctico en este dominio.
+
+4) Fundamentos de Transformers
+- Self-attention y modelado autoregresivo.
+- Por qué los Transformers son adecuados para secuencias de decisiones.
+
+5) Adaptación al problema: DT y TT
+- Decision Transformer y Trajectory Transformer.
+- Intuición de cada variante, ventajas y tradeoffs.
+- Baselines de comparación (`Popularity`, `Behavior Cloning`).
+
+6) Datos, pipeline y protocolo experimental
+- Descripción de datos y cohorts (`pro/new/growth/mostly`).
+- Splits, artefactos, entrenamiento y evaluación reproducible.
+- Métricas de calidad (`HR@K`, `NDCG@K`, `MRR`) y costo (`latencia`).
+
+7) Resultados y discusión
+- Resultados por modelo y por cohorte.
+- Análisis de sensibilidad (ej. parámetros del planner TT).
+- Interpretación técnica y de negocio.
+
+8) Conclusiones, limitaciones y trabajo futuro
+- Síntesis de hallazgos frente a los objetivos.
+- Amenazas a la validez.
+- Líneas de mejora (online eval, tuning, robustez, escalabilidad).
+
 ## Nota de versionado
 
 Por defecto, artefactos grandes generados (`.pth`, splits `.pt`, resultados de grid search) están ignorados por `.gitignore` para mantener el repositorio liviano y enfocado en código/documentación.
